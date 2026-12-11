@@ -1,0 +1,138 @@
+# DeskcommCRM — override para deploy pelo DOKPLOY (compose gerenciado, nada no host).
+#
+#   docker compose -p <app> -f docker-compose.prod.yml -f docker-compose.traefik.yml \
+#     -f docker-compose.dokploy.yml up -d --remove-orphans
+#
+# Esse é o "Command" customizado do serviço Compose no Dokploy (Advanced →
+# Command). O comando padrão do Dokploy usa um arquivo só e `--build`; aqui são
+# três arquivos e nenhum `--build`: o único serviço construído é o `migrate`, e
+# ele se constrói sozinho pelo `pull_policy: build`. Os dois arquivos do upstream
+# ficam intactos. Runbook: deploy/dokploy/README.md.
+#
+# O QUE ESTE ARQUIVO MUDA
+#  1. `migrate`: serviço de execução única que prepara o banco a cada deploy
+#     (docker/migrate/). App, worker e scheduler só sobem depois dele.
+#  2. Versão FIXA das imagens, por DESKCOMM_VERSION (ex.: 1.144.0). Nada de
+#     `:stable` com `pull_policy: always`: o que roda é o que o deploy declarou.
+#  3. `build:` removido do worker, do scheduler e do voice-agent: a VPS nunca
+#     compila essas imagens (o `next build` derruba a memória da máquina).
+#  4. Rede `deskcomm_private`, criada pelo compose do Supabase
+#     (deploy/dokploy/supabase/), por onde app, worker e migrate falam com o banco
+#     e o gateway do Supabase. O banco não entra na rede do Traefik.
+#  5. `drain-vigia`: chama o dreno de eventos a cada 15 min. Substitui o vigia que
+#     o kit instala no crontab do host (drain-watchdog.sh), que aqui não existe.
+#  6. OWNER_PASSWORD zerada no app e no worker: a senha inicial só existe no
+#     `migrate`, e só até o primeiro login.
+
+x-dokploy-endurecido: &endurecido
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+services:
+  migrate:
+    <<: *endurecido
+    build:
+      context: .
+      dockerfile: docker/migrate/Dockerfile
+    image: deskcomm-migrate:${DESKCOMM_VERSION:?defina DESKCOMM_VERSION no env do Dokploy (ex. 1.144.0)}
+    # `build` como política: o compose reconstrói a cada `up`, com cache. Assim o
+    # baseline e o kit dentro da imagem são sempre os da versão do deploy.
+    pull_policy: build
+    restart: "no"
+    mem_limit: 256m
+    env_file: .env
+    environment:
+      APP_VERSION: ${DESKCOMM_VERSION}
+      # O gateway do Supabase pela rede privada (alias do serviço api-gw).
+      SUPABASE_INTERNAL_URL: ${SUPABASE_INTERNAL_URL:-http://supabase-envoy:8000}
+    networks:
+      - deskcomm_private
+
+  app:
+    image: ghcr.io/melgarafael/deskcommcrm:${DESKCOMM_VERSION}
+    pull_policy: missing
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      OWNER_PASSWORD: ""
+      SUPABASE_DB_ADMIN_URL: ""
+    networks:
+      internal: {}
+      proxy: {}
+      deskcomm_private:
+        # O GoTrue busca os modelos de e-mail no app por este nome
+        # (GOTRUE_MAILER_TEMPLATES_* = http://deskcomm-app:3000/email-templates/...).
+        aliases: [deskcomm-app]
+
+  worker:
+    image: ghcr.io/melgarafael/deskcomm-worker:${DESKCOMM_VERSION}
+    pull_policy: missing
+    build: !reset null
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      OWNER_PASSWORD: ""
+      SUPABASE_DB_ADMIN_URL: ""
+    networks:
+      - internal
+      - deskcomm_private
+
+  scheduler:
+    image: ghcr.io/melgarafael/deskcomm-scheduler:${DESKCOMM_VERSION}
+    pull_policy: missing
+    build: !reset null
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  voice-agent:
+    build: !reset null
+
+  redis:
+    image: redis:7.4.2-alpine
+
+  drain-vigia:
+    <<: *endurecido
+    # crond do busybox roda como root e chama setgroups antes de cada rotina:
+    # sem a SETGID o crond segue vivo e nenhuma rotina roda (mesma medição do
+    # `scheduler` no docker-compose.prod.yml).
+    cap_add:
+      - SETGID
+    image: alpine:3.20.3
+    restart: unless-stopped
+    mem_limit: 32m
+    environment:
+      # Mesmo segredo que o scheduler usa no header (docker/scheduler/entrypoint.sh).
+      VIGIA_SEGREDO: ${INTERNAL_CRON_SECRET:-${INTERNAL_SECRET:-}}
+    # O scheduler já chama o dreno a cada minuto. Este é o piso: se o scheduler
+    # cair, o dreno continua a cada 15 min (4 chamadas/hora com tudo saudável).
+    # O header vai por arquivo lido pelo wget, não pela linha de comando.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        [ -n "$$VIGIA_SEGREDO" ] || { echo "drain-vigia: INTERNAL_CRON_SECRET vazio" >&2; exit 1; }
+        umask 077
+        printf '#!/bin/sh\nwget -q -O /dev/null -T 120 --header "Authorization: Bearer %s" http://app:3000/api/v1/cron/event-log-drain || echo "drain-vigia: dreno falhou" >&2\n' "$$VIGIA_SEGREDO" > /usr/local/bin/drenar
+        chmod 0700 /usr/local/bin/drenar
+        echo '*/15 * * * * /usr/local/bin/drenar' > /etc/crontabs/root
+        exec crond -f -l 8
+    healthcheck:
+      test: ["CMD", "pgrep", "crond"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - internal
+
+networks:
+  deskcomm_private:
+    external: true
+    name: deskcomm_private

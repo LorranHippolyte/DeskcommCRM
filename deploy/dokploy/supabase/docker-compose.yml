@@ -1,0 +1,372 @@
+# DeskcommCRM — Supabase self-hosted para deploy pelo DOKPLOY.
+#
+# Serviço Compose PRÓPRIO no Dokploy, no mesmo projeto do CRM, apontando para
+# este repositório com "Compose Path" = deploy/dokploy/supabase/docker-compose.yml.
+# Sobe ANTES do CRM: é ele que cria a rede `deskcomm_private`, que o
+# docker-compose.dokploy.yml do CRM usa como externa. Runbook: deploy/dokploy/README.md.
+#
+# DE ONDE VEM
+# Do docker/docker-compose.yml oficial do Supabase na ref self-hosted/v0.8.1, a
+# mesma que o hostgator-setup-kit fixa (SUPABASE_REF em _common.sh), mais o que o
+# supabase-single-server.override.yml do kit muda. Mesmas imagens, mesmas
+# versões. As diferenças, todas por causa do Dokploy ou do tamanho da instalação:
+#
+#  1. Nenhum bind mount da pasta do repositório: o Dokploy a apaga e reclona a
+#     cada deploy. Configuração embutida em imagem (db/ e api-gw/), dados em
+#     volume nomeado (db-data, storage-data), que também entram no "Volume
+#     Backups" do Dokploy.
+#  2. Nenhuma porta publicada no host. A única entrada é o Traefik do Dokploy,
+#     no mesmo domínio do CRM, só nos seis prefixos das APIs (prioridade 500,
+#     igual ao kit). O Studio NÃO é publicado.
+#  3. Sem `container_name` (evita colisão com outros projetos na VPS).
+#  4. Fora: `supavisor` (o CRM fala direto com o banco pela rede privada) e
+#     `functions` (o CRM não usa Edge Functions; a rota /functions/v1 responde 503).
+#     O Studio fica num profile (`studio`) desligado por padrão: economiza RAM e
+#     superfície. Para abrir: COMPOSE_PROFILES=studio no env deste serviço.
+#  5. Cadastro direto no Auth FECHADO por padrão (DISABLE_SIGNUP=true), casado com
+#     SIGNUP_MODE=so_convite do CRM: é um CRM interno, convites seguem funcionando.
+#
+# Variáveis: deploy/dokploy/supabase/.env.example.
+
+name: deskcomm-supabase
+
+x-endurecido: &endurecido
+  security_opt:
+    - no-new-privileges:true
+
+services:
+
+  studio:
+    <<: *endurecido
+    profiles: ["studio"]
+    image: supabase/studio:2026.09.07-sha-7996410
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"fetch('http://localhost:3000/api/platform/profile').then((r) => {if (r.status !== 200) throw new Error(r.status)})\""
+        ]
+      timeout: 10s
+      interval: 5s
+      retries: 3
+      start_period: 20s
+    environment:
+      HOSTNAME: "0.0.0.0"
+      STUDIO_PG_META_URL: http://meta:8080
+      POSTGRES_PORT: 5432
+      POSTGRES_HOST: db
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_USER_READ_WRITE: postgres
+      PG_META_CRYPTO_KEY: ${PG_META_CRYPTO_KEY:?}
+      PGRST_DB_SCHEMAS: ${PGRST_DB_SCHEMAS:-public,graphql_public}
+      PGRST_DB_MAX_ROWS: ${PGRST_DB_MAX_ROWS:-1000}
+      PGRST_DB_EXTRA_SEARCH_PATH: ${PGRST_DB_EXTRA_SEARCH_PATH:-public}
+      DEFAULT_ORGANIZATION_NAME: DeskcommCRM
+      DEFAULT_PROJECT_NAME: DeskcommCRM
+      SUPABASE_URL: http://api-gw:8000
+      SUPABASE_PUBLIC_URL: https://${DOMAIN:?}
+      SUPABASE_ANON_KEY: ${ANON_KEY:?}
+      SUPABASE_SERVICE_KEY: ${SERVICE_ROLE_KEY:?}
+      AUTH_JWT_SECRET: ${JWT_SECRET:?}
+      ENABLED_FEATURES_LOGS_ALL: "false"
+      SNIPPETS_MANAGEMENT_FOLDER: /app/snippets
+    volumes:
+      - studio-snippets:/app/snippets
+
+  api-gw:
+    <<: *endurecido
+    build:
+      context: ./api-gw
+    image: deskcomm-supabase-envoy:v1.39.1-sb0.8.1
+    pull_policy: build
+    restart: unless-stopped
+    networks:
+      default:
+        aliases: [envoy, kong]
+      deskcomm_private:
+        aliases: [supabase-envoy]
+      proxy: {}
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 1 bash -c '</dev/tcp/127.0.0.1/8000'"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      auth:
+        condition: service_healthy
+      rest:
+        condition: service_healthy
+    environment:
+      ANON_KEY: ${ANON_KEY:?}
+      SERVICE_ROLE_KEY: ${SERVICE_ROLE_KEY:?}
+      SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:-}
+      SUPABASE_SECRET_KEY: ${SUPABASE_SECRET_KEY:-}
+      ANON_KEY_ASYMMETRIC: ""
+      SERVICE_ROLE_KEY_ASYMMETRIC: ""
+      SUPABASE_PUBLIC_URL: https://${DOMAIN:?}
+      DASHBOARD_USERNAME: ${DASHBOARD_USERNAME:-supabase}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:?}
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=${TRAEFIK_NETWORK:-dokploy-network}"
+      - "traefik.http.routers.deskcomm-supabase.rule=Host(`${DOMAIN:?}`) && (PathPrefix(`/auth/v1`) || PathPrefix(`/rest/v1`) || PathPrefix(`/realtime/v1`) || PathPrefix(`/storage/v1`) || PathPrefix(`/functions/v1`) || PathPrefix(`/graphql/v1`))"
+      - "traefik.http.routers.deskcomm-supabase.entrypoints=websecure"
+      - "traefik.http.routers.deskcomm-supabase.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.deskcomm-supabase.priority=500"
+      - "traefik.http.routers.deskcomm-supabase.service=deskcomm-supabase"
+      - "traefik.http.routers.deskcomm-supabase.middlewares=deskcomm-supabase-compress"
+      - "traefik.http.services.deskcomm-supabase.loadbalancer.server.port=8000"
+      - "traefik.http.middlewares.deskcomm-supabase-compress.compress=true"
+
+  auth:
+    <<: *endurecido
+    image: supabase/gotrue:v2.196.0
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9999/health"]
+      timeout: 5s
+      interval: 5s
+      retries: 3
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: 9999
+      API_EXTERNAL_URL: https://${DOMAIN:?}/auth/v1
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${POSTGRES_PASSWORD:?}@db:5432/postgres
+      GOTRUE_SITE_URL: https://${DOMAIN:?}
+      GOTRUE_URI_ALLOW_LIST: https://${DOMAIN:?}/auth/confirm,https://${DOMAIN:?}/**
+      GOTRUE_DISABLE_SIGNUP: ${DISABLE_SIGNUP:-true}
+      GOTRUE_JWT_ADMIN_ROLES: service_role
+      GOTRUE_JWT_AUD: authenticated
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_JWT_EXP: ${JWT_EXPIRY:-3600}
+      GOTRUE_JWT_SECRET: ${JWT_SECRET:?}
+      GOTRUE_JWT_ISSUER: https://${DOMAIN:?}/auth/v1
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
+      GOTRUE_EXTERNAL_ANONYMOUS_USERS_ENABLED: "false"
+      # Confirmação de e-mail LIGADA, fixada aqui como no kit (sem ela qualquer
+      # pessoa confirmaria conta com e-mail que não é dela).
+      GOTRUE_MAILER_AUTOCONFIRM: "false"
+      GOTRUE_SMTP_ADMIN_EMAIL: ${SMTP_ADMIN_EMAIL:-}
+      GOTRUE_SMTP_HOST: ${SMTP_HOST:-}
+      GOTRUE_SMTP_PORT: ${SMTP_PORT:-587}
+      GOTRUE_SMTP_USER: ${SMTP_USER:-}
+      GOTRUE_SMTP_PASS: ${SMTP_PASS:-}
+      GOTRUE_SMTP_SENDER_NAME: ${SMTP_SENDER_NAME:-DeskcommCRM}
+      GOTRUE_MAILER_URLPATHS_INVITE: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_CONFIRMATION: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_RECOVERY: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_EMAIL_CHANGE: /auth/v1/verify
+      # Moldes dos e-mails servidos pelo próprio CRM pela rede privada, como o
+      # kit faz (gravar_modelos_do_gotrue, BASE_INTERNA_DO_APP). `deskcomm-app` é
+      # o alias do app na rede deskcomm_private (docker-compose.dokploy.yml).
+      GOTRUE_MAILER_TEMPLATES_CONFIRMATION: http://deskcomm-app:3000/email-templates/confirmation
+      GOTRUE_MAILER_TEMPLATES_RECOVERY: http://deskcomm-app:3000/email-templates/recovery
+      GOTRUE_MAILER_SUBJECTS_CONFIRMATION: Confirme seu e-mail
+      GOTRUE_MAILER_SUBJECTS_RECOVERY: Redefinir sua senha
+      GOTRUE_EXTERNAL_PHONE_ENABLED: "false"
+      GOTRUE_SMS_AUTOCONFIRM: "false"
+      GOTRUE_DB_MAX_IDLE_POOL_SIZE: "10"
+      GOTRUE_DB_CONN_MAX_IDLE_TIME: 5m
+    networks:
+      default: {}
+      deskcomm_private: {}
+
+  rest:
+    <<: *endurecido
+    image: postgrest/postgrest:v14.17
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "postgrest", "--ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${POSTGRES_PASSWORD:?}@db:5432/postgres
+      PGRST_DB_SCHEMAS: ${PGRST_DB_SCHEMAS:-public,graphql_public}
+      PGRST_DB_MAX_ROWS: ${PGRST_DB_MAX_ROWS:-1000}
+      PGRST_DB_EXTRA_SEARCH_PATH: ${PGRST_DB_EXTRA_SEARCH_PATH:-public}
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_ADMIN_SERVER_PORT: 3001
+      PGRST_ADMIN_SERVER_HOST: localhost
+      PGRST_JWT_SECRET: ${JWT_SECRET:?}
+      PGRST_DB_USE_LEGACY_GUCS: "false"
+      PGRST_APP_SETTINGS_JWT_SECRET: ${JWT_SECRET:?}
+      PGRST_APP_SETTINGS_JWT_EXP: ${JWT_EXPIRY:-3600}
+    command: ["postgrest"]
+
+  realtime:
+    <<: *endurecido
+    image: supabase/realtime:v2.134.10
+    restart: unless-stopped
+    networks:
+      default:
+        # O tenant do Realtime self-hosted é derivado deste nome (o compose
+        # oficial o usa como container_name; aqui vira alias).
+        aliases: [realtime-dev.supabase-realtime]
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -sSfL --head -o /dev/null -H \"Authorization: Bearer $${ANON_KEY_HEALTH}\" http://localhost:4000/api/tenants/realtime-dev/health"
+        ]
+      timeout: 5s
+      interval: 30s
+      retries: 3
+      start_period: 10s
+    environment:
+      ANON_KEY_HEALTH: ${ANON_KEY:?}
+      PORT: 4000
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: supabase_admin
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?}
+      DB_NAME: postgres
+      DB_AFTER_CONNECT_QUERY: 'SET search_path TO _realtime'
+      DB_ENC_KEY: ${REALTIME_DB_ENC_KEY:?}
+      API_JWT_SECRET: ${JWT_SECRET:?}
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:?}
+      METRICS_JWT_SECRET: ${JWT_SECRET:?}
+      ERL_AFLAGS: -proto_dist inet_tcp
+      DNS_NODES: "''"
+      RLIMIT_NOFILE: "10000"
+      APP_NAME: realtime
+      SEED_SELF_HOST: "true"
+      RUN_JANITOR: "true"
+      DISABLE_HEALTHCHECK_LOGGING: "true"
+
+  storage:
+    <<: *endurecido
+    image: supabase/storage-api:v1.74.0
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      rest:
+        condition: service_started
+      imgproxy:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://storage:5000/status"]
+      timeout: 5s
+      interval: 5s
+      retries: 3
+      start_period: 10s
+    environment:
+      ANON_KEY: ${ANON_KEY:?}
+      SERVICE_KEY: ${SERVICE_ROLE_KEY:?}
+      POSTGREST_URL: http://rest:3000
+      AUTH_JWT_SECRET: ${JWT_SECRET:?}
+      DATABASE_URL: postgres://supabase_storage_admin:${POSTGRES_PASSWORD:?}@db:5432/postgres
+      STORAGE_PUBLIC_URL: https://${DOMAIN:?}
+      REQUEST_ALLOW_X_FORWARDED_PATH: "true"
+      FILE_SIZE_LIMIT: 52428800
+      STORAGE_BACKEND: file
+      GLOBAL_S3_BUCKET: stub
+      FILE_STORAGE_BACKEND_PATH: /var/lib/storage
+      TENANT_ID: stub
+      REGION: stub
+      ENABLE_IMAGE_TRANSFORMATION: "true"
+      IMGPROXY_URL: http://imgproxy:5001
+      S3_PROTOCOL_ACCESS_KEY_ID: ${S3_PROTOCOL_ACCESS_KEY_ID:?}
+      S3_PROTOCOL_ACCESS_KEY_SECRET: ${S3_PROTOCOL_ACCESS_KEY_SECRET:?}
+    volumes:
+      - storage-data:/var/lib/storage
+
+  imgproxy:
+    <<: *endurecido
+    image: darthsim/imgproxy:v3.31.4
+    restart: unless-stopped
+    volumes:
+      - storage-data:/var/lib/storage:ro
+    healthcheck:
+      test: ["CMD", "imgproxy", "health"]
+      timeout: 5s
+      interval: 5s
+      retries: 3
+    environment:
+      IMGPROXY_BIND: ":5001"
+      IMGPROXY_LOCAL_FILESYSTEM_ROOT: /
+      IMGPROXY_USE_ETAG: "true"
+      IMGPROXY_AUTO_WEBP: "true"
+      IMGPROXY_MAX_SRC_RESOLUTION: 16.8
+
+  meta:
+    <<: *endurecido
+    image: supabase/postgres-meta:v0.99.0
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PG_META_PORT: 8080
+      PG_META_DB_HOST: db
+      PG_META_DB_PORT: 5432
+      PG_META_DB_NAME: postgres
+      PG_META_DB_USER: postgres
+      PG_META_DB_PASSWORD: ${POSTGRES_PASSWORD:?}
+      CRYPTO_KEY: ${PG_META_CRYPTO_KEY:?}
+
+  db:
+    build:
+      context: ./db
+    image: deskcomm-supabase-db:17.6.1.136-sb0.8.1
+    pull_policy: build
+    restart: unless-stopped
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - db-config:/etc/postgresql-custom
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    environment:
+      POSTGRES_HOST: /var/run/postgresql
+      PGPORT: 5432
+      POSTGRES_PORT: 5432
+      PGPASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      PGDATABASE: postgres
+      POSTGRES_DB: postgres
+      JWT_SECRET: ${JWT_SECRET:?}
+      JWT_EXP: ${JWT_EXPIRY:-3600}
+    command:
+      [
+        "postgres",
+        "-c",
+        "config_file=/etc/postgresql/postgresql.conf",
+        "-c",
+        "log_min_messages=fatal"
+      ]
+    networks:
+      default: {}
+      deskcomm_private:
+        aliases: [supabase-db]
+
+volumes:
+  db-data:
+  db-config:
+  storage-data:
+  studio-snippets:
+
+networks:
+  # Criada AQUI, com nome fixo, para o CRM (outro serviço Compose do Dokploy)
+  # entrar nela como externa. Só app, worker e migrate do CRM e auth, api-gw e
+  # db daqui participam. Fora da rede do Traefik.
+  deskcomm_private:
+    name: deskcomm_private
+  proxy:
+    external: true
+    name: ${TRAEFIK_NETWORK:-dokploy-network}
