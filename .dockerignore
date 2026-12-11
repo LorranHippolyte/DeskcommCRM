@@ -35,3 +35,8 @@ evidence
 # backup.sh os grava ao lado do código na VPS, e o `COPY . .` os levaria para
 # dentro da imagem.
 backups
+
+**/crm.env
+**/supabase.env
+**/waha.env
+deploy/dokploy/**/.env

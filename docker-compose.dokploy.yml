@@ -1,0 +1,214 @@
+# DeskcommCRM — override para deploy pelo DOKPLOY (compose gerenciado, nada no host).
+#
+#   docker compose -p <app> --env-file .env -f docker-compose.prod.yml -f docker-compose.traefik.yml \
+#     -f docker-compose.dokploy.yml up -d --remove-orphans
+#
+# Esse é o "Command" customizado do serviço Compose no Dokploy (Advanced →
+# Command). O comando padrão do Dokploy usa um arquivo só e `--build`; aqui são
+# três arquivos e nenhum `--build`: o único serviço construído é o `migrate`, e
+# ele se constrói sozinho pelo `pull_policy: build`. Os dois arquivos do upstream
+# ficam intactos. Runbook: deploy/dokploy/README.md.
+#
+# O QUE ESTE ARQUIVO MUDA
+#  1. `migrate`: serviço de execução única que prepara o banco a cada deploy
+#     (docker/migrate/). App, worker e scheduler só sobem depois dele.
+#  2. Versão FIXA das imagens, por DESKCOMM_VERSION (ex.: 1.144.0). Nada de
+#     `:stable` com `pull_policy: always`: o que roda é o que o deploy declarou.
+#  3. `build:` removido do worker, do scheduler e do voice-agent: a VPS nunca
+#     compila essas imagens (o `next build` derruba a memória da máquina).
+#  4. Rede privada com prefixo DESKCOMM_INSTANCIA, criada pelo Supabase
+#     (deploy/dokploy/supabase/), por onde app, worker e migrate falam com o banco
+#     e o gateway do Supabase. O banco não entra na rede do Traefik.
+#  5. `drain-vigia`: chama o dreno de eventos a cada 15 min. Substitui o vigia que
+#     o kit instala no crontab do host (drain-watchdog.sh), que aqui não existe.
+#  6. OWNER_PASSWORD zerada no app e no worker: a senha inicial só existe no
+#     `migrate`, e só até o primeiro login.
+
+x-dokploy-endurecido: &endurecido
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-alias-app: &alias-app ${DESKCOMM_INSTANCIA:-deskcomm}-app
+
+services:
+  migrate:
+    <<: *endurecido
+    build:
+      context: .
+      dockerfile: docker/migrate/Dockerfile
+    image: ${DESKCOMM_INSTANCIA:-deskcomm}-migrate:${DESKCOMM_VERSION:?defina DESKCOMM_VERSION no env do Dokploy (ex. 1.144.0)}
+    # `build` como política: o compose reconstrói a cada `up`, com cache. Assim o
+    # baseline e o kit dentro da imagem são sempre os da versão do deploy.
+    pull_policy: build
+    restart: "no"
+    mem_limit: 256m
+    logging: *logging
+    env_file: .env
+    environment:
+      APP_VERSION: ${DESKCOMM_VERSION}
+    networks:
+      - deskcomm_private
+
+  app:
+    image: ghcr.io/melgarafael/deskcommcrm:${DESKCOMM_VERSION}@${DESKCOMM_APP_DIGEST:?}
+    pull_policy: missing
+    depends_on:
+      # O Compose remove esta entrada e mantém a dependência de SRH do upstream.
+      waha: !reset null
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      OWNER_PASSWORD: ""
+      SUPABASE_DB_ADMIN_URL: ""
+      AGENT_WORKER_DB_PASSWORD: ""
+      WAHA_API_BASE_URL: http://genesis-waha:3000
+      WAHA_WEBHOOK_BASE_URL: http://${DESKCOMM_INSTANCIA:-deskcomm}-app:3000
+      UPSTASH_REDIS_REST_URL: http://deskcomm-srh:80
+    networks:
+      internal:
+        aliases: [*alias-app]
+      proxy: {}
+      deskcomm_private:
+        # O GoTrue busca os modelos de e-mail no app por este nome
+        # (GOTRUE_MAILER_TEMPLATES_* = http://deskcomm-app:3000/email-templates/...).
+        aliases: [deskcomm-app]
+      genesis_waha:
+        aliases: [*alias-app]
+    labels:
+      # Bloqueia também as rotas com token; o WAHA já chega pelo alias interno.
+      - "traefik.http.routers.${TRAEFIK_ROTA:-${COMPOSE_PROJECT_NAME:-deskcomm}}-waha-privado.rule=Host(`${DOMAIN}`) && PathPrefix(`/api/v1/webhooks/waha`)"
+      - "traefik.http.routers.${TRAEFIK_ROTA:-${COMPOSE_PROJECT_NAME:-deskcomm}}-waha-privado.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.${TRAEFIK_ROTA:-${COMPOSE_PROJECT_NAME:-deskcomm}}-waha-privado.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      - "traefik.http.routers.${TRAEFIK_ROTA:-${COMPOSE_PROJECT_NAME:-deskcomm}}-waha-privado.priority=1100"
+      - "traefik.http.routers.${TRAEFIK_ROTA:-${COMPOSE_PROJECT_NAME:-deskcomm}}-waha-privado.service=${TRAEFIK_ROTA:-${COMPOSE_PROJECT_NAME:-deskcomm}}"
+      - "traefik.http.routers.${TRAEFIK_ROTA:-${COMPOSE_PROJECT_NAME:-deskcomm}}-waha-privado.middlewares=${TRAEFIK_ROTA:-${COMPOSE_PROJECT_NAME:-deskcomm}}-deny"
+
+  worker:
+    image: ghcr.io/melgarafael/deskcomm-worker:${DESKCOMM_VERSION}@${DESKCOMM_WORKER_DIGEST:?}
+    pull_policy: missing
+    build: !reset null
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      OWNER_PASSWORD: ""
+      SUPABASE_DB_ADMIN_URL: ""
+      AGENT_WORKER_DB_PASSWORD: ""
+      WAHA_API_BASE_URL: http://genesis-waha:3000
+      WAHA_WEBHOOK_BASE_URL: http://${DESKCOMM_INSTANCIA:-deskcomm}-app:3000
+      UPSTASH_REDIS_REST_URL: http://deskcomm-srh:80
+    networks:
+      internal: {}
+      deskcomm_private: {}
+      genesis_waha: {}
+
+  scheduler:
+    image: ghcr.io/melgarafael/deskcomm-scheduler:${DESKCOMM_VERSION}@${DESKCOMM_SCHEDULER_DIGEST:?}
+    pull_policy: missing
+    build: !reset null
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  waha:
+    # O WAHA da operação tem Compose próprio e guarda as sessões no Postgres.
+    profiles: ["waha-embutido-desativado"]
+
+  voice-agent:
+    build: !reset null
+    environment:
+      AGENT_WORKER_DB_PASSWORD: ""
+
+  redis:
+    image: redis:7.4.2-alpine@sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952
+    networks:
+      internal:
+        aliases: [deskcomm-redis]
+
+  srh:
+    environment:
+      SRH_CONNECTION_STRING: redis://deskcomm-redis:6379
+    networks:
+      internal:
+        aliases: [deskcomm-srh]
+
+  drain-vigia:
+    <<: *endurecido
+    # crond do busybox roda como root e chama setgroups antes de cada rotina:
+    # sem a SETGID o crond segue vivo e nenhuma rotina roda (mesma medição do
+    # `scheduler` no docker-compose.prod.yml).
+    cap_add:
+      - SETGID
+    image: ghcr.io/melgarafael/deskcomm-scheduler:${DESKCOMM_VERSION}@${DESKCOMM_SCHEDULER_DIGEST:?}
+    pull_policy: missing
+    logging: *logging
+    restart: unless-stopped
+    mem_limit: 32m
+    environment:
+      # Mesmo segredo que o scheduler usa no header (docker/scheduler/entrypoint.sh).
+      VIGIA_SEGREDO: ${INTERNAL_CRON_SECRET:-${INTERNAL_SECRET:-}}
+      VIGIA_APP: *alias-app
+    # O scheduler já chama o dreno a cada minuto. Este é o piso: se o scheduler
+    # cair, o dreno continua a cada 15 min (4 chamadas/hora com tudo saudável).
+    # O curl lê o header em arquivo 600. A linha do cron só conhece o caminho.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        case "$${VIGIA_SEGREDO:-}" in
+          ''|*[!0-9a-f]*) echo '⛔ drain-vigia: INTERNAL_CRON_SECRET deve ser hexadecimal.' >&2; exit 1 ;;
+        esac
+        case "$${VIGIA_APP:-}" in
+          ''|*[!a-z0-9-]*) echo '⛔ drain-vigia: confira o nome em DESKCOMM_INSTANCIA.' >&2; exit 1 ;;
+        esac
+        umask 077
+        mkdir -p /run/deskcomm-vigia
+        chmod 700 /run/deskcomm-vigia
+        printf '%s\n' "Authorization: Bearer $$VIGIA_SEGREDO" > /run/deskcomm-vigia/header
+        chmod 600 /run/deskcomm-vigia/header
+        unset VIGIA_SEGREDO
+        printf '*/15 * * * * curl -fsS -m120 -H @/run/deskcomm-vigia/header http://%s:3000/api/v1/cron/event-log-drain >/dev/null || echo "⚠ drain-vigia: dreno falhou" >&2\n' "$$VIGIA_APP" > /etc/crontabs/root
+        exec crond -f -l 8
+    healthcheck:
+      test: ["CMD", "pgrep", "crond"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - internal
+
+networks:
+  deskcomm_private:
+    external: true
+    name: ${DESKCOMM_INSTANCIA:-deskcomm}_private
+  genesis_waha:
+    external: true
+    name: ${WAHA_NETWORK:-genesis_waha}
+
+# Redis é efêmero. Os volumes dos perfis opcionais mantêm o nome entre deploys.
+volumes:
+  waha-data:
+    name: ${DESKCOMM_INSTANCIA:-deskcomm}_waha_data
+  waha-media:
+    name: ${DESKCOMM_INSTANCIA:-deskcomm}_waha_media
+  wacalls-data:
+    name: ${DESKCOMM_INSTANCIA:-deskcomm}_wacalls_data
+  asterisk-data:
+    name: ${DESKCOMM_INSTANCIA:-deskcomm}_asterisk_data
+  asterisk-logs:
+    name: ${DESKCOMM_INSTANCIA:-deskcomm}_asterisk_logs
+  caddy-data:
+    name: ${DESKCOMM_INSTANCIA:-deskcomm}_caddy_data
+  caddy-config:
+    name: ${DESKCOMM_INSTANCIA:-deskcomm}_caddy_config
