@@ -14,8 +14,10 @@ falhar() {
 [[ -n "${RESTAURAR_AGE_IDENTITY:-}" ]] || falhar "preencha RESTAURAR_AGE_IDENTITY no Environment."
 [[ "$RESTAURAR_AGE_IDENTITY" =~ ^AGE-SECRET-KEY-1[0-9A-Z]+$ ]] \
   || falhar "RESTAURAR_AGE_IDENTITY deve conter uma única linha de chave privada age."
-snapshot="/backups/$RESTAURAR_SNAPSHOT"
-[[ -d "$snapshot" ]] || falhar "snapshot $RESTAURAR_SNAPSHOT ausente no volume de backups."
+origem=/backups
+[[ -z "${RESTAURAR_VOLUME:-}" ]] || origem=/restauro
+snapshot="$origem/$RESTAURAR_SNAPSHOT"
+[[ -d "$snapshot" ]] || falhar "snapshot $RESTAURAR_SNAPSHOT ausente em $origem."
 
 temporarios="$(mktemp -d /run/restaurar.XXXXXXXX)"
 trap 'rm -rf -- "$temporarios"' EXIT
@@ -49,6 +51,13 @@ psql_seguro() {
   psql -X -w -v ON_ERROR_STOP=1 "$@"
 }
 
+abortar_carga() {
+  printf '\n%s\n' "DO \$\$ BEGIN RAISE EXCEPTION 'restauração abortada: produtor falhou'; END \$\$;"
+  # Se o SQL parou no meio de um COPY, o erro acima pode virar dado. A saída
+  # do produtor continua sendo falha e o EOF encerra a sessão sem COMMIT.
+  return 1
+}
+
 conferir_vazio() {
   local banco="$1" consulta="$2" total
   total="$(PGDATABASE="$banco" psql_seguro -Atc "$consulta")" \
@@ -64,8 +73,16 @@ conferir_vazio() {
 carregar() {
   local arquivo="$1"
   shift
-  if ! decifrar "$arquivo" | pg_restore -w -d "$PGDATABASE" \
-    --clean --if-exists --single-transaction "$@"; then
+  # pg_restore -d controla seu próprio COMMIT. O psql só recebe COMMIT após
+  # o pg_restore e o age terminarem com sucesso (pipefail).
+  if ! {
+    printf '%s\n' 'BEGIN;'
+    if decifrar "$arquivo" | pg_restore --clean --if-exists "$@" -f -; then
+      printf '\n%s\n' 'COMMIT;'
+    else
+      abortar_carga
+    fi
+  } | psql_seguro -q >/dev/null; then
     falhar "falha ao carregar $arquivo. Mantenha os consumidores parados e confira o destino."
   fi
 }
@@ -160,20 +177,25 @@ restaurar_supabase() {
     "$temporarios/dados.toc" > "$temporarios/tabelas"
   [[ -s "$temporarios/tabelas" ]] || falhar "não encontrei tabelas no inventário do snapshot."
 
+  if ! decifrar storage.tar.gz.age | tar -xzf - -C /storage; then
+    falhar "a extração do Storage falhou antes da carga no banco. Use um volume novo para repetir."
+  fi
+
+  # setval não volta no rollback. O destino é novo e descartável em caso de falha.
   if ! {
     printf '%s\n' 'BEGIN;' 'SET LOCAL session_replication_role = replica;'
     printf 'TRUNCATE %s;\n' "$(cat "$temporarios/tabelas")"
-    decifrar banco.dump.age | pg_restore --data-only --no-owner --no-privileges \
-      --use-list="$temporarios/dados.toc" -f -
-    printf '%s\n' 'COMMIT;'
+    if decifrar banco.dump.age | pg_restore --data-only --no-owner --no-privileges \
+      --use-list="$temporarios/dados.toc" -f -; then
+      printf '\n%s\n' 'COMMIT;'
+    else
+      abortar_carga
+    fi
   } | psql_seguro -q >/dev/null; then
-    falhar "falha ao carregar os dados de banco.dump.age (nada foi gravado). Confira se o destino é da mesma versão do snapshot."
+    falhar "falha ao carregar os dados de banco.dump.age. Confira a versão do destino e use volumes novos para repetir."
   fi
   c_ok "dados de $esquemas carregados"
 
-  if ! decifrar storage.tar.gz.age | tar -xzf - -C /storage; then
-    falhar "banco carregado, mas a extração do Storage falhou. Confira o volume antes de repetir."
-  fi
   psql_seguro -c "
     select (select count(*) from pg_tables where schemaname = 'public') as tabelas_public,
            (select count(*) from auth.users) as usuarios_auth,

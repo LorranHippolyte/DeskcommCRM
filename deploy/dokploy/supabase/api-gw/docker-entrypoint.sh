@@ -3,16 +3,17 @@ set -e
 
 echo "Gerando configuração do Envoy..."
 
-# Substitui as variáveis no template LDS antes de iniciar o gateway.
-# O delimitador | deixa as barras das URLs intactas.
-sed -e "s|\${ANON_KEY}|${ANON_KEY}|g" \
-    -e "s|\${ANON_KEY_ASYMMETRIC}|${ANON_KEY_ASYMMETRIC}|g" \
-    -e "s|\${SERVICE_ROLE_KEY}|${SERVICE_ROLE_KEY}|g" \
-    -e "s|\${SERVICE_ROLE_KEY_ASYMMETRIC}|${SERVICE_ROLE_KEY_ASYMMETRIC}|g" \
-    -e "s|\${SUPABASE_PUBLISHABLE_KEY}|${SUPABASE_PUBLISHABLE_KEY}|g" \
-    -e "s|\${SUPABASE_SECRET_KEY}|${SUPABASE_SECRET_KEY}|g" \
-    -e "s|\${SUPABASE_PUBLIC_URL}|${SUPABASE_PUBLIC_URL}|g" \
-    /etc/envoy/lds.template.yaml > /etc/envoy/lds.yaml
+# Substitui só as variáveis previstas, com os valores lidos do ambiente.
+# O printf copia os valores literalmente, sem expô-los nos argumentos do awk.
+umask 077
+awk '{
+    while (match($0, /\$\{(ANON_KEY(_ASYMMETRIC)?|SERVICE_ROLE_KEY(_ASYMMETRIC)?|SUPABASE_(PUBLISHABLE_KEY|SECRET_KEY|PUBLIC_URL))\}/)) {
+        nome = substr($0, RSTART + 2, RLENGTH - 3)
+        printf "%s%s", substr($0, 1, RSTART - 1), ENVIRON[nome]
+        $0 = substr($0, RSTART + RLENGTH)
+    }
+    print
+}' /etc/envoy/lds.template.yaml > /etc/envoy/lds.yaml
 
 if [ -n "$SUPABASE_SECRET_KEY" ] && \
    [ -n "$SUPABASE_PUBLISHABLE_KEY" ] && \

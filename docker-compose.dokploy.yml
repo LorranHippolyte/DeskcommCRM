@@ -1,6 +1,6 @@
 # DeskcommCRM — override para deploy pelo DOKPLOY (compose gerenciado, nada no host).
 #
-#   docker compose -p <app> -f docker-compose.prod.yml -f docker-compose.traefik.yml \
+#   docker compose -p <app> --env-file .env -f docker-compose.prod.yml -f docker-compose.traefik.yml \
 #     -f docker-compose.dokploy.yml up -d --remove-orphans
 #
 # Esse é o "Command" customizado do serviço Compose no Dokploy (Advanced →

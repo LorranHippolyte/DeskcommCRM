@@ -77,3 +77,45 @@ pendentes de uma janela com containers.
 - **`pg_restore -f -`** na preparação de permissões (o PG 17 exige `-f` ou `-d`); essa etapa saiu com a reescrita.
 - **`restaurar.md`**: ordem nova do passo 1 e registro dos ensaios de 11/12/2026.
 
+## Rodada 4
+
+- **R4.1** — O Supabase valida e extrai o Storage antes da carga de dados. No
+  Supabase e no WAHA, `psql` só recebe `COMMIT` após `age` e `pg_restore`
+  terminarem com sucesso. Uma falha encerra a sessão sem confirmar a carga
+  daquele banco. Efeitos de `setval` podem permanecer no destino descartável.
+- **R4.2** — Removidos `jwt.sql`, as variáveis JWT do `db` e os parâmetros
+  `PGRST_APP_SETTINGS_JWT_*`. O CRM dispensa `app.settings.jwt_secret`.
+- **R4.3** — Os três serviços usam **Create .env File** e um **Command**
+  explícito, com cada `.env` e os caminhos resolvidos a partir do checkout.
+  O diretório do primeiro `-f` determina os caminhos relativos do Compose.
+- **R4.4** — A cópia do R2 entra num volume novo indicado por `RESTAURAR_VOLUME`
+  e montado somente para leitura pelo job. Sem a variável, o job lê o backup
+  local. O runbook cobre o corte e a volta de domínio e webhook.
+- **R4.5** — O `migrate` bloqueia a subida se o ambiente exigir assinatura e
+  `platform_settings` a desativar. A exceção temporária
+  `WAHA_WEBHOOK_PERMITIR_SEM_ASSINATURA=1` emite aviso e preserva o dado.
+- **R4.6** — O WAHA reenvia a cada 30 segundos por até 60 tentativas. Janelas
+  superiores a 30 minutos começam com **Stop** também no WAHA.
+- **R4.7** — `gerar-env.sh` recusa destinos numa working tree Git. Os arquivos
+  de ambiente do Dokploy entram nas exclusões do Git e do build.
+- **R4.8** — O Envoy renderiza os valores pelo ambiente e registra o caminho
+  sem query nem `Referer`. O formatter foi conferido na [documentação do Envoy v1.39.1](https://www.envoyproxy.io/docs/envoy/v1.39.1/api-v3/extensions/formatter/req_without_query/v3/req_without_query.proto).
+- **R4.9** — Mantido `GOTRUE_RATE_LIMIT_HEADER`. No GoTrue v2.196.0, a linha
+  `if valuesStr == "" {` de `performRateLimitingWithHeader` leva ao aviso e ao
+  retorno antecipado sem aplicar o limite por header. O Envoy preserva a
+  ausência de `X-Forwarded-For` na chamada interna com `skip_xff_append: true`.
+  A action do CRM mantém o limite por IP do navegador.
+  [Código do GoTrue v2.196.0](https://github.com/supabase/auth/blob/v2.196.0/internal/api/middleware.go#:~:text=valuesStr%20%3A%3D%20req.Header.Get%28limitHeader%29)
+- **R4.10** — Os privilégios do `agent_worker` seguem o upstream. A redução
+  de escopo ficou registrada em **Riscos aceitos** para uma issue no upstream.
+- **R4.11** — O guia exige Compose ≥ 2.24.4, aponta a limpeza de imagens e
+  cache pelo Dokploy e registra que o banco e o Storage são copiados em sequência.
+- **R4.12** — Conferência dos Markdown do deploy concluída e linhas vazias
+  finais removidas. Bash 3.2, ShellCheck, `git diff --check` e `config -q` dos
+  três modelos aprovados. Dublês exercitaram as falhas de `age`, `pg_restore`
+  e Storage, além do bloqueio e da exceção do `migrate`.
+
+### Ensaio da rodada 4 (orquestrador, containers reais, 11/12/2026)
+
+Do zero, com os comandos do runbook a partir da raiz (sem `--project-directory`): WAHA, Supabase e CRM saudáveis; migrate verde; GUC `app.settings.jwt_secret` ausente; login 200, senha errada 400, signup 422, `/pg/` e `/` 403; log do Envoy sem query e sem `Referer`; migrate barra a subida com `exigir_assinatura_no_webhook=false`; backup pelo `backup-agora`; restauração pelo volume de transporte com login 200 e contagens iguais; snapshot corrompido barrado sem tocar no destino.
+

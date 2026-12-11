@@ -351,7 +351,11 @@ if [[ "${WAHA_WEBHOOK_REQUIRE_SIGNATURE:-}" == true ]]; then
       select from public.platform_settings where exigir_assinatura_no_webhook is false
     );' 2>/dev/null)"; then
     if [[ "$assinatura_desligada" == t ]]; then
-      printf '⚠ migrate: platform_settings sobrepõe o Environment. Ligue “Exigir assinatura nas entregas do canal” em /admin/sistema.\n' >&2
+      instrucao='Religue “Exigir assinatura nas entregas do canal” em /admin/sistema.'
+      if [[ "${WAHA_WEBHOOK_PERMITIR_SEM_ASSINATURA:-0}" != 1 ]]; then
+        falhar "assinatura do webhook desativada em platform_settings. $instrucao"
+      fi
+      printf '⚠ migrate: assinatura do webhook desativada. Exceção autorizada por WAHA_WEBHOOK_PERMITIR_SEM_ASSINATURA=1. %s\n' "$instrucao" >&2
     fi
   else
     printf '⚠ migrate: não consegui conferir a assinatura do webhook em platform_settings. Confira em /admin/sistema.\n' >&2

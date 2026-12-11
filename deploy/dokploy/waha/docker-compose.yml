@@ -66,6 +66,9 @@ services:
       WHATSAPP_HOOK_URL: http://${DESKCOMM_INSTANCIA:-deskcomm}-app:3000/api/v1/webhooks/waha
       WHATSAPP_HOOK_EVENTS: message.any,message.ack,message.edited,message.revoked,message.reaction,session.status,state.change,call.received
       WHATSAPP_HOOK_HMAC_KEY: ${WAHA_HMAC_SECRET:?}
+      WHATSAPP_HOOK_RETRIES_POLICY: constant
+      WHATSAPP_HOOK_RETRIES_DELAY_SECONDS: "30"
+      WHATSAPP_HOOK_RETRIES_ATTEMPTS: "60"
     volumes:
       - waha-media:/app/.media
     networks:
@@ -140,11 +143,13 @@ services:
     restart: "no"
     environment:
       <<: *conexao-backup
+      RESTAURAR_VOLUME: ${RESTAURAR_VOLUME:-}
       RESTAURAR_SNAPSHOT: ${RESTAURAR_SNAPSHOT:-}
       RESTAURAR_AGE_IDENTITY: ${RESTAURAR_AGE_IDENTITY:-}
       RESTAURAR_SOBRE_BANCO_EXISTENTE: ${RESTAURAR_SOBRE_BANCO_EXISTENTE:-0}
     volumes:
       - waha-backups:/backups:ro
+      - restauro:/restauro:ro
 
 volumes:
   waha-db-data:
@@ -153,6 +158,8 @@ volumes:
     name: ${WAHA_MEDIA_VOLUME:-waha_media}
   waha-backups:
     name: ${WAHA_BACKUP_VOLUME:-waha_backups}
+  restauro:
+    name: ${RESTAURAR_VOLUME:-waha_restauro}
 
 networks:
   proxy:

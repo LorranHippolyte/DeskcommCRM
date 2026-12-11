@@ -34,6 +34,10 @@ done
 
 umask 077
 mkdir -p "$saida"
+if command -v git >/dev/null &&
+   [[ "$(git -C "$saida" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
+  falhar "a pasta de saída fica dentro de uma working tree Git. Use uma pasta fora do repositório."
+fi
 # Noclobber também recusa corrida com outra execução e links simbólicos.
 set -C
 for arquivo in supabase.env crm.env waha.env; do

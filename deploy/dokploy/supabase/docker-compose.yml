@@ -235,8 +235,6 @@ services:
       PGRST_ADMIN_SERVER_HOST: localhost
       PGRST_JWT_SECRET: ${JWT_SECRET:?}
       PGRST_DB_USE_LEGACY_GUCS: "false"
-      PGRST_APP_SETTINGS_JWT_SECRET: ${JWT_SECRET:?}
-      PGRST_APP_SETTINGS_JWT_EXP: ${JWT_EXPIRY:-3600}
     command: ["postgrest"]
     networks:
       default:
@@ -395,8 +393,6 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
       PGDATABASE: postgres
       POSTGRES_DB: postgres
-      JWT_SECRET: ${JWT_SECRET:?}
-      JWT_EXP: ${JWT_EXPIRY:-3600}
     command:
       [
         "postgres",
@@ -435,11 +431,13 @@ services:
     restart: "no"
     environment:
       <<: *conexao-backup
+      RESTAURAR_VOLUME: ${RESTAURAR_VOLUME:-}
       RESTAURAR_SNAPSHOT: ${RESTAURAR_SNAPSHOT:-}
       RESTAURAR_AGE_IDENTITY: ${RESTAURAR_AGE_IDENTITY:-}
       RESTAURAR_SOBRE_BANCO_EXISTENTE: ${RESTAURAR_SOBRE_BANCO_EXISTENTE:-0}
     volumes:
       - backups:/backups:ro
+      - restauro:/restauro:ro
       - storage-data:/storage
 
 volumes:
@@ -453,6 +451,8 @@ volumes:
     name: ${DESKCOMM_INSTANCIA:-deskcomm}_studio_snippets
   backups:
     name: ${DESKCOMM_INSTANCIA:-deskcomm}_backups
+  restauro:
+    name: ${RESTAURAR_VOLUME:-${DESKCOMM_INSTANCIA:-deskcomm}_restauro}
 
 networks:
   # Criada AQUI, com nome fixo, para o CRM (outro serviço Compose do Dokploy)
