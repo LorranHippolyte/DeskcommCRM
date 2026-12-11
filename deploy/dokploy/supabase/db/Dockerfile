@@ -6,7 +6,7 @@
 # inode antigo (doc do Dokploy, "Volumes in Docker Compose Not Working"). Os
 # arquivos desta pasta são cópia fiel de docker/volumes/db/ da ref; para subir
 # de versão, troque a imagem base e recopie os arquivos da nova ref.
-FROM supabase/postgres:17.6.1.136
+FROM supabase/postgres:17.6.1.136@sha256:f371b5f3f2ac0a05703f33d6e6134515fb2498cab708fb948a0aeb7481467c00
 
 COPY realtime.sql  /docker-entrypoint-initdb.d/migrations/99-realtime.sql
 COPY webhooks.sql  /docker-entrypoint-initdb.d/init-scripts/98-webhooks.sql

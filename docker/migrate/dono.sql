@@ -1,14 +1,11 @@
--- DeskcommCRM — promoção do primeiro admin (serviço `migrate`, deploy por Dokploy).
---
--- Porte do bloco "Criando o primeiro admin" do hostgator-setup-kit/install.sh.
--- A diferença é de forma, não de regra: lá os valores entram por interpolação do
--- shell num heredoc; aqui entram como variáveis do psql (`-v`), lidas por
--- `current_setting`, porque o psql não substitui `:var` dentro de `$$ ... $$`.
--- Assim um e-mail com aspas não vira SQL.
---
--- Uso: psql -v ON_ERROR_STOP=1 -v owner_email=... -v app_locale=pt-BR -v ai_provider=... -f dono.sql
--- O usuário já precisa existir em auth.users (o entrypoint o cria pela Admin API do GoTrue).
+-- A conta já existe no Auth. Trave a promoção e respeite qualquer concessão
+-- anterior, inclusive revogada, se outro bootstrap tiver chegado primeiro.
+\getenv owner_email OWNER_EMAIL
+\getenv app_locale APP_LOCALE
+\getenv ai_provider AI_PROVIDER
 
+begin;
+lock table public.platform_admins in share row exclusive mode;
 select set_config('deskcomm.owner_email', :'owner_email', false),
        set_config('deskcomm.app_locale', :'app_locale', false),
        set_config('deskcomm.ai_provider', :'ai_provider', false);
@@ -21,10 +18,11 @@ declare
   v_locale text := coalesce(nullif(current_setting('deskcomm.app_locale'), ''), 'pt-BR');
   v_provider text := current_setting('deskcomm.ai_provider');
 begin
-  select id into v_uid from auth.users where email = v_email;
-  if v_uid is null then
-    raise exception 'usuário % não encontrado no auth.users (a criação no Auth falhou?)', v_email;
+  if exists (select 1 from public.platform_admins) then
+    return;
   end if;
+
+  select id into strict v_uid from auth.users where lower(email) = v_email;
 
   select id into v_org from public.organizations where slug = 'minha-empresa';
   if v_org is null then
@@ -57,13 +55,13 @@ begin
 
   insert into public.user_organizations (user_id, organization_id, role, accepted_at)
   values (v_uid, v_org, 'admin', now())
-  on conflict (user_id, organization_id) do update set role = 'admin', revoked_at = null;
+  on conflict (user_id, organization_id) do update
+    set role = 'admin' where user_organizations.revoked_at is null;
 
   -- mfa_required explícito (false): o default da coluna é true e faria toda
   -- instalação nascer exigindo TOTP do dono (ver o comentário no install.sh).
-  if not exists (select 1 from public.platform_admins where user_id = v_uid and revoked_at is null) then
-    insert into public.platform_admins (user_id, granted_by, scope, mfa_required, reason)
-    values (v_uid, v_uid, 'full', false, 'Bootstrap inicial do self-host (Dokploy)');
-  end if;
+  insert into public.platform_admins (user_id, granted_by, scope, mfa_required, reason)
+  values (v_uid, v_uid, 'full', false, 'Bootstrap inicial do self-host (Dokploy)');
 end
 $$;
+commit;

@@ -16,10 +16,10 @@
 #
 # Base Debian, e não Alpine: o kit é bash, usa substituição de processo e
 # `comm`/`sort` do coreutils, e a versão do psql acompanha a do servidor (17).
-FROM postgres:17-bookworm
+FROM postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends curl ca-certificates \
+ && apt-get install -y --no-install-recommends curl ca-certificates jq python3 \
  && rm -rf /var/lib/apt/lists/*
 
 COPY hostgator-setup-kit/ /kit/

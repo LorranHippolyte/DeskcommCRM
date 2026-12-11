@@ -15,7 +15,7 @@ resources:
             - endpoint:
                 address:
                   socket_address:
-                    address: auth
+                    address: deskcomm-sb-auth
                     port_value: 9999
     health_checks:
       - timeout: 2s
@@ -47,7 +47,7 @@ resources:
             - endpoint:
                 address:
                   socket_address:
-                    address: rest
+                    address: deskcomm-sb-rest
                     port_value: 3000
     health_checks:
       - timeout: 2s
@@ -111,7 +111,7 @@ resources:
             - endpoint:
                 address:
                   socket_address:
-                    address: storage
+                    address: deskcomm-sb-storage
                     port_value: 5000
     health_checks:
       - timeout: 2s
@@ -174,7 +174,7 @@ resources:
             - endpoint:
                 address:
                   socket_address:
-                    address: meta
+                    address: deskcomm-sb-meta
                     port_value: 8080
     health_checks:
       - timeout: 2s
@@ -206,7 +206,7 @@ resources:
             - endpoint:
                 address:
                   socket_address:
-                    address: studio
+                    address: deskcomm-sb-studio
                     port_value: 3000
     health_checks:
       - timeout: 2s

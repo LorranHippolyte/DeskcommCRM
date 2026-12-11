@@ -1,0 +1,162 @@
+# Serviço Compose independente. O CRM entra em WAHA_NETWORK; o banco e os
+# backups ficam na rede default, fora do Traefik e das outras ferramentas.
+name: genesis-waha
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-endurecido: &endurecido
+  security_opt:
+    - no-new-privileges:true
+  logging: *logging
+  restart: unless-stopped
+
+x-ferramentas-backup: &ferramentas-backup
+  <<: *endurecido
+  build:
+    context: ../supabase/backup
+  image: deskcomm-backup:pg17
+  pull_policy: build
+  mem_limit: 256m
+  tmpfs: [/run]
+  depends_on:
+    waha-db:
+      condition: service_healthy
+
+x-conexao-backup: &conexao-backup
+  PGHOST: genesis-waha-db
+  PGUSER: postgres
+  PGDATABASE: waha
+  PGPASSWORD: ${WAHA_DB_PASSWORD:?}
+  BACKUP_WAHA: "1"
+
+services:
+  waha:
+    <<: *endurecido
+    image: devlikeapro/waha:latest-2026.11.1@sha256:10269d02a020472ca6ed6d58a3a7c3a67cae6a551bb45ebdfe3492077121feaf
+    mem_limit: 1g
+    depends_on:
+      waha-db:
+        condition: service_healthy
+    environment:
+      # O cliente manda a chave em texto; o WAHA compara o SHA-512.
+      WAHA_API_KEY: ${WAHA_API_KEY:?}
+      WHATSAPP_API_KEY_EXCLUDE_PATH: ping,health
+      WAHA_DASHBOARD_ENABLED: "true"
+      WAHA_DASHBOARD_USERNAME: ${WAHA_DASHBOARD_USERNAME:?}
+      WAHA_DASHBOARD_PASSWORD: ${WAHA_DASHBOARD_PASSWORD:?}
+      WHATSAPP_SWAGGER_ENABLED: "true"
+      WHATSAPP_SWAGGER_USERNAME: ${WHATSAPP_SWAGGER_USERNAME:?}
+      WHATSAPP_SWAGGER_PASSWORD: ${WHATSAPP_SWAGGER_PASSWORD:?}
+      WAHA_PRINT_QR: "false"
+      # URLs de mídia saem com o domínio público para os consumidores da API.
+      # O CRM busca essa mídia pelo alias interno e reaproveita só o caminho.
+      WAHA_BASE_URL: https://${WAHA_DOMAIN:?}
+      WHATSAPP_DEFAULT_ENGINE: NOWEB
+      WAHA_NOWEB_WA_VERSION: ${WAHA_NOWEB_WA_VERSION:-auto-web}
+      WAHA_NOWEB_WA_VERSION_FORCE: ${WAHA_NOWEB_WA_VERSION_FORCE:-false}
+      WHATSAPP_RESTART_ALL_SESSIONS: "True"
+      WHATSAPP_SESSIONS_POSTGRESQL_URL: postgresql://postgres:${WAHA_DB_PASSWORD:?}@genesis-waha-db:5432/waha?sslmode=disable
+      WHATSAPP_FILES_FOLDER: /app/.media
+      # Uma hora cobre o backoff de persistência de mídia do CRM.
+      WHATSAPP_FILES_LIFETIME: "3600"
+      WHATSAPP_HOOK_URL: http://${DESKCOMM_INSTANCIA:-deskcomm}-app:3000/api/v1/webhooks/waha
+      WHATSAPP_HOOK_EVENTS: message.any,message.ack,message.edited,message.revoked,message.reaction,session.status,state.change,call.received
+      WHATSAPP_HOOK_HMAC_KEY: ${WAHA_HMAC_SECRET:?}
+    volumes:
+      - waha-media:/app/.media
+    networks:
+      default: {}
+      proxy: {}
+      genesis_waha:
+        aliases: [genesis-waha]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/ping').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=${TRAEFIK_NETWORK:-dokploy-network}"
+      - "traefik.http.services.${WAHA_ROTA:-genesis-waha}.loadbalancer.server.port=3000"
+      # Swagger usa /, /-json e caminhos próprios de assets. A regra de
+      # menor prioridade protege esses caminhos e o dashboard com o mesmo par.
+      - "traefik.http.routers.${WAHA_ROTA:-genesis-waha}-painel.rule=Host(`${WAHA_DOMAIN:?}`)"
+      - "traefik.http.routers.${WAHA_ROTA:-genesis-waha}-painel.priority=100"
+      - "traefik.http.routers.${WAHA_ROTA:-genesis-waha}-painel.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.${WAHA_ROTA:-genesis-waha}-painel.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      - "traefik.http.routers.${WAHA_ROTA:-genesis-waha}-painel.service=${WAHA_ROTA:-genesis-waha}"
+      - "traefik.http.routers.${WAHA_ROTA:-genesis-waha}-painel.middlewares=${WAHA_ROTA:-genesis-waha}-basicauth"
+      # O .env guarda o bcrypt entre aspas simples para preservar os $.
+      # Em label literal, o Compose exige $$ para cada cifrão do hash.
+      - "traefik.http.middlewares.${WAHA_ROTA:-genesis-waha}-basicauth.basicauth.users=${WAHA_PAINEL_BASICAUTH:?}"
+      # Chamadas de API usam X-Api-Key, inclusive quando saem do dashboard.
+      - "traefik.http.routers.${WAHA_ROTA:-genesis-waha}-api.rule=Host(`${WAHA_DOMAIN:?}`) && (Path(`/api`) || PathPrefix(`/api/`) || Path(`/ping`) || Path(`/health`))"
+      - "traefik.http.routers.${WAHA_ROTA:-genesis-waha}-api.priority=200"
+      - "traefik.http.routers.${WAHA_ROTA:-genesis-waha}-api.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.${WAHA_ROTA:-genesis-waha}-api.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      - "traefik.http.routers.${WAHA_ROTA:-genesis-waha}-api.service=${WAHA_ROTA:-genesis-waha}"
+
+  waha-db:
+    <<: *endurecido
+    image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+    mem_limit: 256m
+    environment:
+      POSTGRES_DB: waha
+      POSTGRES_PASSWORD: ${WAHA_DB_PASSWORD:?}
+    volumes:
+      - waha-db-data:/var/lib/postgresql/data
+    networks:
+      default:
+        aliases: [genesis-waha-db]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "waha"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  backup: &backup
+    <<: *ferramentas-backup
+    environment:
+      <<: *conexao-backup
+      BACKUP_AGE_RECIPIENT: ${BACKUP_AGE_RECIPIENT:?}
+    volumes:
+      - waha-backups:/backups
+
+  backup-agora:
+    <<: *backup
+    profiles: ["backup"]
+    command: ["agora"]
+    restart: "no"
+
+  restaurar:
+    <<: *ferramentas-backup
+    profiles: ["restaurar"]
+    entrypoint: ["/usr/local/bin/restaurar-dokploy"]
+    restart: "no"
+    environment:
+      <<: *conexao-backup
+      RESTAURAR_SNAPSHOT: ${RESTAURAR_SNAPSHOT:-}
+      RESTAURAR_AGE_IDENTITY: ${RESTAURAR_AGE_IDENTITY:-}
+      RESTAURAR_SOBRE_BANCO_EXISTENTE: ${RESTAURAR_SOBRE_BANCO_EXISTENTE:-0}
+    volumes:
+      - waha-backups:/backups:ro
+
+volumes:
+  waha-db-data:
+    name: ${WAHA_DB_VOLUME:-waha_db_data}
+  waha-media:
+    name: ${WAHA_MEDIA_VOLUME:-waha_media}
+  waha-backups:
+    name: ${WAHA_BACKUP_VOLUME:-waha_backups}
+
+networks:
+  proxy:
+    external: true
+    name: ${TRAEFIK_NETWORK:-dokploy-network}
+  genesis_waha:
+    name: ${WAHA_NETWORK:-genesis_waha}
