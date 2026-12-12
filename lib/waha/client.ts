@@ -20,6 +20,12 @@ import {
 import { wahaPayloadSchema, type WahaPayload } from "@/lib/waha/envelope";
 import { classificarFalhaDeAlcance, explicarFalhaDeAlcance } from "@/lib/net/alcance";
 import { TETO_DE_MIDIA_MS } from "@/lib/waha/teto-de-midia";
+import { parseWahaMessageId } from "@/lib/waha/message-id";
+import type {
+  OpcoesDaPaginaDoAcervo,
+  PaginaDaJanela,
+  PaginaDeConversasDoAcervo,
+} from "@/lib/channels/historico/descoberta";
 
 /** Uma etiqueta do WhatsApp Business como o transporte a entrega (#5296). */
 export interface EtiquetaDoWhatsappDoCanal {
@@ -348,6 +354,26 @@ export function codigoDaRecusaNoCorpo(corpo: string): number | null {
 }
 
 const errorEnvelope = z.object({ statusCode: z.number(), error: z.string(), message: z.string() });
+
+function parametrosDaPaginaDeMensagens(opts: PaginaDaJanela): URLSearchParams {
+  const qs = new URLSearchParams({
+    limit: String(opts.limit),
+    offset: String(opts.offset),
+    downloadMedia: "false",
+    sortBy: "timestamp",
+    sortOrder: "asc",
+    "filter.timestamp.gte": String(opts.desde),
+  });
+  if (opts.ate !== undefined) qs.set("filter.timestamp.lte", String(opts.ate));
+  return qs;
+}
+
+function lerMensagemNaJanela(item: unknown, opts: PaginaDaJanela): WahaPayload | null {
+  const p = wahaPayloadSchema.safeParse(item);
+  if (!p.success || typeof p.data.timestamp !== "number" || p.data.timestamp < opts.desde) return null;
+  if (opts.ate !== undefined && p.data.timestamp > opts.ate) return null;
+  return p.data;
+}
 
 /**
  * O leitor da lista de participantes (`participantesDoGrupo`), puro para o
@@ -849,11 +875,50 @@ export class WahaClient {
         : id && typeof id === "object" && typeof (id as Record<string, unknown>)._serialized === "string"
           ? ((id as Record<string, unknown>)._serialized as string)
           : null;
-      if (!chatId || chatId.endsWith("@g.us") || chatId === "status@broadcast") return;
+      if (!chatId || /@(?:g\.us|broadcast|newsletter)$/.test(chatId)) return;
       const ultima = o.conversationTimestamp ?? (o.lastMessage as Record<string, unknown> | null | undefined)?.timestamp;
       conversas.push({ chatId, ultimaEm: typeof ultima === "number" ? ultima : null, posicao: opts.offset + i });
     });
     return { conversas, lidas: bruto.length };
+  }
+
+  /** Descobre conversas 1:1 presentes nas mensagens, inclusive as ausentes de /chats. */
+  async paginaDeConversasNoAcervo(
+    session: string,
+    opts: OpcoesDaPaginaDoAcervo,
+  ): Promise<PaginaDeConversasDoAcervo | null> {
+    const qs = parametrosDaPaginaDeMensagens(opts);
+    if (opts.ordem) qs.set("sortOrder", opts.ordem);
+    const res = await this.fetchComTeto(`${this.baseUrl}/api/${encodeURIComponent(session)}/chats/all/messages?${qs}`, {
+      headers: { "X-Api-Key": this.apiKey },
+    });
+    if ([400, 404, 422].includes(res.status)) return null;
+    if (!res.ok) throw new Error(`waha_messages_${res.status}`);
+    const bruto: unknown = await res.json().catch(() => null);
+    if (!Array.isArray(bruto)) throw new Error("waha_messages_invalido");
+    const conversas = new Map<string, PaginaDeConversasDoAcervo["conversas"][number]>();
+    for (const item of bruto) {
+      if (!item || typeof item !== "object") continue;
+      const { timestamp } = item as { timestamp?: unknown };
+      if (typeof timestamp !== "number" || timestamp < opts.desde || timestamp > opts.ate) continue;
+      // O segundo segmento é o chat, mesmo quando o id traz um participante no fim.
+      const chatId = /^(?:false|true)_(\d+@(?:lid|c\.us|s\.whatsapp\.net))_[^_]+/.exec(parseWahaMessageId(item) ?? "")?.[1];
+      if (!chatId) continue;
+      let conversa = conversas.get(chatId);
+      if (!conversa) {
+        conversa = { chatId, ultimaEm: timestamp, ...(opts.incluirMensagens && { mensagens: [] }) };
+        conversas.set(chatId, conversa);
+      }
+      conversa.ultimaEm = Math.max(conversa.ultimaEm ?? timestamp, timestamp);
+      if (conversa.mensagens) {
+        const mensagem = lerMensagemNaJanela(item, opts);
+        if (mensagem) conversa.mensagens.push(mensagem);
+      }
+    }
+    return {
+      conversas: Array.from(conversas.values()),
+      lidas: bruto.length,
+    };
   }
 
   /**
@@ -948,16 +1013,9 @@ export class WahaClient {
   async paginaDeMensagens(
     session: string,
     chatId: string,
-    opts: { limit: number; offset: number; desde: number },
+    opts: PaginaDaJanela,
   ): Promise<{ mensagens: WahaPayload[]; lidas: number }> {
-    const qs = new URLSearchParams({
-      limit: String(opts.limit),
-      offset: String(opts.offset),
-      downloadMedia: "false",
-      sortBy: "timestamp",
-      sortOrder: "asc",
-      "filter.timestamp.gte": String(opts.desde),
-    });
+    const qs = parametrosDaPaginaDeMensagens(opts);
     const res = await this.fetchComTeto(
       `${this.baseUrl}/api/${encodeURIComponent(session)}/chats/${encodeURIComponent(chatId)}/messages?${qs}`,
       { headers: { "X-Api-Key": this.apiKey } },
@@ -968,10 +1026,8 @@ export class WahaClient {
     if (!Array.isArray(bruto)) throw new Error("waha_messages_invalido");
     const mensagens: WahaPayload[] = [];
     for (const item of bruto) {
-      const p = wahaPayloadSchema.safeParse(item);
-      if (!p.success) continue;
-      if (typeof p.data.timestamp !== "number" || p.data.timestamp < opts.desde) continue;
-      mensagens.push(p.data);
+      const mensagem = lerMensagemNaJanela(item, opts);
+      if (mensagem) mensagens.push(mensagem);
     }
     return { mensagens, lidas: bruto.length };
   }
