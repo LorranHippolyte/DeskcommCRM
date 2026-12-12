@@ -5,8 +5,8 @@
 #
 # Esse é o "Command" customizado do serviço Compose no Dokploy (Advanced →
 # Command). O comando padrão do Dokploy usa um arquivo só e `--build`; aqui são
-# três arquivos e nenhum `--build`: o único serviço construído é o `migrate`, e
-# ele se constrói sozinho pelo `pull_policy: build`. Os dois arquivos do upstream
+# três arquivos e nenhum `--build`: constroem-se o `migrate` e, temporariamente,
+# o `app` (ver o bloco dele), os dois pelo `pull_policy: build`. Os dois arquivos do upstream
 # ficam intactos. Runbook: deploy/dokploy/README.md.
 #
 # O QUE ESTE ARQUIVO MUDA
@@ -58,8 +58,21 @@ services:
       - deskcomm_private
 
   app:
-    image: ghcr.io/melgarafael/deskcommcrm:${DESKCOMM_VERSION}@${DESKCOMM_APP_DIGEST:?}
-    pull_policy: missing
+    # TEMPORÁRIO (12/12/2026): o app é construído aqui a partir de v1.144.0 mais a
+    # correção da importação do histórico (branch release/1.144.0-historico),
+    # enquanto o projeto original não publica uma versão com ela. Worker e
+    # scheduler seguem nas imagens publicadas. Para voltar: trocar este bloco por
+    #   image: ghcr.io/melgarafael/deskcommcrm:${DESKCOMM_VERSION}@${DESKCOMM_APP_DIGEST:?}
+    #   pull_policy: missing
+    # e apagar o `build`. O contexto é um commit fixo: nada entra sem mudar aqui.
+    build: !override
+      context: https://github.com/LorranHippolyte/DeskcommCRM.git#8a9426022882921c58661929ef84a22daff37929
+      dockerfile: Dockerfile
+      args:
+        APP_VERSION: 1.144.0+historico
+        NODE_HEAP_MB: "6144"
+    image: ${DESKCOMM_INSTANCIA:-deskcomm}-app:1.144.0-historico
+    pull_policy: build
     depends_on:
       # O Compose remove esta entrada e mantém a dependência de SRH do upstream.
       waha: !reset null
