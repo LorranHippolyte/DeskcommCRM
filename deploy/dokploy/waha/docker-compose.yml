@@ -63,8 +63,9 @@ services:
       WHATSAPP_FILES_FOLDER: /app/.media
       # Uma hora cobre o backoff de persistência de mídia do CRM.
       WHATSAPP_FILES_LIFETIME: "3600"
-      WHATSAPP_HOOK_URL: http://${DESKCOMM_INSTANCIA:-deskcomm}-app:3000/api/v1/webhooks/waha
-      WHATSAPP_HOOK_EVENTS: message.any,message.ack,message.edited,message.revoked,message.reaction,session.status,state.change,call.received
+      # Permite desligar o webhook global no modo standalone passando WAHA_HOOK_URL= vazio no Environment.
+      WHATSAPP_HOOK_URL: ${WAHA_HOOK_URL-http://${DESKCOMM_INSTANCIA:-deskcomm}-app:3000/api/v1/webhooks/waha}
+      WHATSAPP_HOOK_EVENTS: ${WAHA_HOOK_EVENTS-message.any,message.ack,message.edited,message.revoked,message.reaction,session.status,state.change,call.received}
       WHATSAPP_HOOK_HMAC_KEY: ${WAHA_HMAC_SECRET:?}
       WHATSAPP_HOOK_RETRIES_POLICY: constant
       WHATSAPP_HOOK_RETRIES_DELAY_SECONDS: "30"
