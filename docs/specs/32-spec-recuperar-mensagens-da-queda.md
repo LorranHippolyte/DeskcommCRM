@@ -100,13 +100,16 @@ as 26 mensagens de 6 conversas, e não as 225 conversas da importação inteira 
 - **Janela com fim:** a importação passa a ter `desde` e `ate`. A manual continua "de N dias até
   agora" (`dias` preenchido, `desde`/`ate` vazios). A automática (item 2) usa `desde`/`ate` e deixa
   `dias` vazio.
-  - O cliente do canal só filtra `timestamp >= desde` no servidor (`lib/waha/client.ts`); `ate` é
-    filtro **local**, na rodada, e a mensagem cortada continua contando em `lidas` (o offset do
-    cursor depende disso).
+  - Quando o canal oferece a busca de mensagens de todo o acervo, ela complementa a lista de
+    conversas. A rodada fixa a janela no cursor e pede os dois limites ao canal, inclusive na
+    leitura por conversa. Cursores antigos e canais sem essa busca continuam com o limite
+    superior local. O offset sempre avança pela quantidade de itens devolvidos pelo canal.
   - A rodada não grava mensagem fora de `[desde, ate)`.
 - **Prévia:** respeita o escopo. `calcularPrevia` passa a receber o cliente administrador e o
   `organization_id` para resolver as fichas. Com `so_crm`, conta só o que casaria; a resolução de
-  `@lid` gasta do mesmo teto de chamadas da prévia (100).
+  `@lid` gasta do mesmo teto de chamadas da prévia (100). Quando há busca no acervo, a prévia
+  conta as mensagens e mídias desde as mais recentes. Se atingir o teto ou o prazo, devolve
+  os totais que já apurou com `parcial: true`.
 - **Tela:** opção **"Só contatos do CRM"**, ligada por padrão; a prévia mostra o número do escopo
   escolhido.
 - Repetida não entra (C19); grupo e status ficam fora; só imagem e áudio baixam; só administrador

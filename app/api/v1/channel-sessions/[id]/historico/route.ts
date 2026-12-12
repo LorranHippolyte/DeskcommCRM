@@ -170,6 +170,13 @@ export async function GET(req: NextRequest, { params }: Context): Promise<Respon
   return lerHistorico(createAdminClient(), auth.org.orgId, (await params).id, requestId);
 }
 
+/** A lista interna de chats pode conter milhares de identificadores do canal. */
+function importacaoPublica<T extends object>(linha: T & { cursor?: Record<string, unknown> | null }) {
+  if (!linha.cursor) return linha;
+  const { descoberta: _descoberta, ...cursor } = linha.cursor;
+  return { ...linha, cursor };
+}
+
 async function lerHistorico(
   db: SupabaseClient,
   organizationId: string,
@@ -224,8 +231,8 @@ async function lerHistorico(
   return ok(
     {
       guardar_historico: sessao.guardarHistorico,
-      importacao: data ?? null,
-      recuperacao_da_queda: daQueda ?? null,
+      importacao: data ? importacaoPublica(data) : null,
+      recuperacao_da_queda: daQueda ? importacaoPublica(daQueda) : null,
       analise,
       previa_analise: previaAnalise,
     },
@@ -388,5 +395,5 @@ export async function POST(req: NextRequest, { params }: Context): Promise<Respo
     return fail("invalid_state_transition", "Esta importação não pode mais fazer isso.", 409, { requestId });
   }
   auditar(t.acao, { importacao_id: importacao.id, de: (atual as { status: string }).status, para: t.para });
-  return ok({ importacao }, { requestId });
+  return ok({ importacao: importacaoPublica(importacao) }, { requestId });
 }

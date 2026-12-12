@@ -130,6 +130,22 @@ beforeEach(() => {
 });
 
 describe("importação do histórico: rotas (#999)", () => {
+  it("mantém a lista interna de chats fora da resposta de acompanhamento e de retomada", async () => {
+    const cursor = { indiceConversa: 0, descoberta: { conversas: [{ chatId: "111111111111111@lid" }] } };
+    const imp = linha({ status: "erro", cursor });
+    const recuperacao = linha({ status: "rodando", origem: "queda", cursor });
+    const leitura = await GET(req({}, "GET"), context());
+    expect(leitura.status).toBe(200);
+    const { importacao, recuperacao_da_queda } = (await leitura.json()).data;
+    expect(importacao.cursor).toEqual({ indiceConversa: 0 });
+    expect(recuperacao_da_queda.cursor).toEqual({ indiceConversa: 0 });
+    recuperacao.status = "cancelada";
+    const retomada = await POST(req({ acao: "retomar", importacaoId: imp.id }), context());
+    expect(retomada.status).toBe(200);
+    expect((await retomada.json()).data.importacao.cursor).toEqual({ indiceConversa: 0 });
+    expect(imp.cursor).toEqual(cursor);
+  });
+
   it("prévia nova com importação rodando no mesmo número: 409, sem contar nem gravar", async () => {
     linha({ status: "rodando" });
     const r = await POST(req({ acao: "previa", dias: 90 }), context());

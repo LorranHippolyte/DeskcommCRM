@@ -36,6 +36,9 @@
  *     mais antigo para o mais novo, garantida pelo cliente);
  *   - `desde` (epoch em segundos) é fixado na PRIMEIRA rodada: recalcular a
  *     cada rodada faria a janela deslizar e o offset apontar para outro lugar.
+ *   - Nas importações novas com descoberta no acervo, `descoberta` guarda o
+ *     fim da janela, o progresso da busca e a lista deduplicada de chats.
+ *     Depois da busca, `indiceConversa` é uma posição nessa lista congelada.
  *
  * O offset avança por `lidas`, o que o canal DEVOLVEU antes do schema local
  * (`paginaDeMensagens`): avançar pelo pedido pularia mensagens quando o canal
@@ -84,6 +87,12 @@ import {
 import { previaDaMensagem } from "@/lib/messaging/previa-da-mensagem";
 import { MARGEM_PARA_CHAMADA_MS, TETO_DO_DOWNLOAD_MS } from "@/lib/channels/historico/prazo";
 import {
+  chaveDaConversa,
+  PAGINA_DO_ACERVO,
+  type CanalDaDescoberta,
+  type ConversaDoAcervo,
+} from "@/lib/channels/historico/descoberta";
+import {
   candidatosDeExternalId,
   identidadeDoChat,
   mapearMensagemDoAcervo,
@@ -124,6 +133,12 @@ export interface CursorDaImportacao {
   offsetMensagens: number;
   /** Epoch em segundos; fixado na primeira rodada. */
   desde?: number;
+  descoberta?: {
+    fase: "acervo" | "lista" | "pronta";
+    offset: number;
+    ate: number;
+    conversas: ConversaDoAcervo[];
+  };
   /**
    * A conversa de `indiceConversa` já passou inteira pela trava de apagamento
    * a pedido: `offsetMensagens` é da passada de gravação. Falso (ou ausente):
@@ -161,7 +176,7 @@ export interface TocadaDaRecuperacao {
 }
 
 /** O cursor de posição: o que a rodada firma e refaz. `tocadas` tem vida própria. */
-type CursorDePosicao = Required<Omit<CursorDaImportacao, "tocadas">>;
+type CursorDePosicao = Required<Omit<CursorDaImportacao, "tocadas" | "descoberta">>;
 
 /** Uma mensagem que esta rodada acabou de gravar (não as que já existiam). */
 export interface MensagemGravadaDaRodada {
@@ -262,8 +277,8 @@ export async function rodarUmaRodada(
   const cursorSalvo = imp.cursor ?? {};
   const escopo: EscopoDaImportacao = imp.escopo ?? "todos";
   const origemDaQueda = imp.origem === "queda";
-  // Janela com fim (Spec 32 §1): `desde` manda sobre `dias`; `ate` é exclusivo e
-  // filtra LOCAL, na rodada (o canal só filtra o início).
+  // Janela com fim (Spec 32 §1): `desde` manda sobre `dias`; `ate` é exclusivo.
+  // O filtro local também vale para os cursores legados, que só pedem o início ao canal.
   const desdeDaLinha = imp.desde ? Math.floor(Date.parse(imp.desde) / 1000) : null;
   const ateSegundos = imp.ate ? Math.floor(Date.parse(imp.ate) / 1000) : null;
   const dentroDoFim = (p: WahaPayload) =>
@@ -281,16 +296,15 @@ export async function rodarUmaRodada(
     fichaContactId: cursorSalvo.fichaContactId ?? null,
     fichaChatId: cursorSalvo.fichaChatId ?? null,
   };
+  let descoberta = cursorSalvo.descoberta;
   // Só da queda; mudar `tocadas` não mexe no cursor de posição (não é refeito).
   let tocadas: Record<string, TocadaDaRecuperacao> = origemDaQueda ? { ...(cursorSalvo.tocadas ?? {}) } : {};
-  /** Manual grava o cursor como sempre; a queda leva também as conversas tocadas. */
-  const cursorParaGravar = (): CursorDaImportacao => {
-    // `fichaContactId` só vai ao banco quando há ficha decidida: o cursor da
-    // importação manual (`todos`) fica exatamente como sempre foi.
+  const cursorParaGravar = (incluirDescoberta: boolean): CursorDaImportacao => {
+    // Só guarda a ficha no cursor depois de confirmá-la para o chat atual.
     const { fichaContactId, fichaChatId, ...posicao } = cursor;
     const base: CursorDaImportacao =
       fichaContactId && fichaChatId ? { ...posicao, fichaContactId, fichaChatId } : posicao;
-    return origemDaQueda ? { ...base, tocadas } : base;
+    return { ...base, ...(incluirDescoberta && descoberta && { descoberta }), ...(origemDaQueda && { tocadas }) };
   };
   const irParaConversa = (posicao: number) => {
     cursor.indiceConversa = posicao;
@@ -316,7 +330,7 @@ export async function rodarUmaRodada(
     const { data, error } = await admin
       .from("importacoes_de_historico")
       .update({
-        cursor: cursorParaGravar(),
+        cursor: cursorParaGravar(extra.status !== "concluida"),
         conversas_feitas: (imp.conversas_feitas ?? 0) + desta.conversas,
         mensagens_gravadas: (imp.mensagens_gravadas ?? 0) + desta.gravadas,
         mensagens_existentes: (imp.mensagens_existentes ?? 0) + desta.existentes,
@@ -470,6 +484,24 @@ export async function rodarUmaRodada(
 
   try {
     const canal = getWahaClient();
+    const leitorDoAcervo: CanalDaDescoberta | null = canal;
+    // Cursor antigo continua na lista original, preservando o sentido de seus offsets.
+    if (
+      (!canal || leitorDoAcervo?.paginaDeConversasNoAcervo) &&
+      cursorSalvo.desde === undefined &&
+      cursor.indiceConversa === 0 &&
+      cursor.offsetMensagens === 0 &&
+      !cursor.conferida
+    ) {
+      // Exclui o segundo em andamento para a chegada ao vivo não deslocar as páginas.
+      const ultimoSegundoFechado = Math.floor(relogio() / 1000) - 1;
+      descoberta ??= {
+        fase: "acervo",
+        offset: 0,
+        ate: Math.min(ultimoSegundoFechado, ateSegundos === null ? Infinity : ateSegundos - 1),
+        conversas: [],
+      };
+    }
     if (!canal) throw new Error("canal_nao_configurado");
     const { data: sessao, error: erroDaSessao } = await admin
       .from("channel_sessions")
@@ -481,15 +513,60 @@ export async function rodarUmaRodada(
     const nomeNoCanal = (sessao as { waha_session_name?: string } | null)?.waha_session_name;
     if (!nomeNoCanal) throw new Error("sessao_nao_encontrada");
 
+    if (descoberta && descoberta.fase !== "pronta") {
+      const conversas = new Map(descoberta.conversas.map((c) => [chaveDaConversa(c.chatId), c]));
+      while (descoberta && descoberta.fase !== "pronta") {
+        if (noTeto()) return await encerrar("rodando");
+        chamadas += 1;
+        const noAcervo: boolean = descoberta.fase === "acervo";
+        const pagina = noAcervo
+          ? await leitorDoAcervo?.paginaDeConversasNoAcervo?.(nomeNoCanal, {
+              limit: PAGINA_DO_ACERVO,
+              offset: descoberta.offset,
+              desde: cursor.desde,
+              ate: descoberta.ate,
+            })
+          : await canal.paginaDeConversas(nomeNoCanal, { limit: PAGINA_DE_CONVERSAS, offset: descoberta.offset });
+        if (!pagina) {
+          descoberta = undefined;
+          break;
+        }
+        if (pagina.lidas === 0) {
+          descoberta.fase = noAcervo ? "lista" : "pronta";
+          descoberta.offset = 0;
+          continue;
+        }
+        for (const { chatId, ultimaEm } of pagina.conversas) {
+          if (!noAcervo && ultimaEm !== null && ultimaEm < cursor.desde) continue;
+          const chave = chaveDaConversa(chatId);
+          const anterior = conversas.get(chave);
+          if (!anterior) {
+            conversas.set(chave, { chatId, ultimaEm });
+          } else if (!noAcervo) {
+            // Usa o endereço anunciado pela lista e a data conferida na janela.
+            conversas.set(chave, { ...anterior, chatId });
+          } else if (ultimaEm !== null && (anterior.ultimaEm === null || ultimaEm > anterior.ultimaEm)) {
+            conversas.set(chave, { ...anterior, ultimaEm });
+          }
+        }
+        // Só firma uma página inteira, mesmo que todos os itens dela sejam de grupos.
+        descoberta.offset += pagina.lidas;
+        descoberta.conversas = Array.from(conversas.values());
+      }
+    }
+
     for (;;) {
       if (noTeto()) return await encerrar("rodando");
 
       const offsetDaPagina = cursor.indiceConversa;
-      chamadas += 1;
-      const pagina = await canal.paginaDeConversas(nomeNoCanal, {
-        limit: PAGINA_DE_CONVERSAS,
-        offset: offsetDaPagina,
-      });
+      const fatia = descoberta?.conversas.slice(offsetDaPagina, offsetDaPagina + PAGINA_DE_CONVERSAS);
+      if (!fatia) chamadas += 1;
+      const pagina = fatia
+        ? { conversas: fatia.map((c, i) => ({ ...c, posicao: offsetDaPagina + i })), lidas: fatia.length }
+        : await canal.paginaDeConversas(nomeNoCanal, {
+            limit: PAGINA_DE_CONVERSAS,
+            offset: offsetDaPagina,
+          });
       if (pagina.lidas === 0) return await encerrar("concluida", { erro: null });
 
       for (const conversa of pagina.conversas) {
@@ -535,6 +612,7 @@ export async function rodarUmaRodada(
             limit: limite,
             offset: cursor.offsetMensagens,
             desde: cursor.desde,
+            ate: descoberta?.ate,
           });
           // Escopo `so_crm` (Spec 32 §1): a ficha é decidida na 1ª página, antes de
           // qualquer gravação. Erro na consulta LANÇA (falha fechada) e a rodada para em erro.
@@ -567,7 +645,11 @@ export async function rodarUmaRodada(
           }
           // Só `lidas === 0` é fim: página inteira recusada pelo schema não é.
           if (lidas === 0) {
-            if (cursor.conferida || cursor.offsetMensagens === 0) break;
+            if (cursor.conferida || cursor.offsetMensagens === 0) {
+              // Uma conversa que apareceu na lista depois do corte pode estar vazia na janela fixa.
+              ignorada = descoberta !== undefined && !cursor.conferida;
+              break;
+            }
             // Conferida inteira e sem marca: a passada de gravação começa do zero.
             cursor.conferida = true;
             cursor.offsetMensagens = 0;
@@ -650,7 +732,7 @@ export async function rodarUmaRodada(
         }
 
         if (ignorada) {
-          // Chat fora do escopo: não conta como conversa feita, e não gasta o teto.
+          // Chat fora do escopo ou sem mensagens na janela fixa não gasta o teto.
           irParaConversa(cursor.indiceConversa + 1);
           firmar();
           continue;

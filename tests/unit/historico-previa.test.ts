@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type * as FichasDoCrm from "@/lib/channels/historico/fichas-do-crm";
 
 // ingest.ts importa @/lib/audit (→ supabase/server → validação de env).
 vi.mock("@/lib/audit", () => ({ audit: vi.fn() }));
@@ -6,7 +7,7 @@ vi.mock("@/lib/audit", () => ({ audit: vi.fn() }));
 // A ficha do escopo `so_crm`: só o telefone 5511900000001 tem ficha viva nesta organização.
 const fichas = vi.hoisted(() => ({ comFicha: new Set<string>(["5511900000001"]) }));
 vi.mock("@/lib/channels/historico/fichas-do-crm", async (orig) => ({
-  ...(await orig<typeof import("@/lib/channels/historico/fichas-do-crm")>()),
+  ...(await orig<typeof FichasDoCrm>()),
   fichaDoCrmParaOChat: async (_admin: unknown, args: { telefones: string[] }) =>
     args.telefones.some((t) => fichas.comFicha.has(t)) ? { contactId: "ct-1" } : null,
 }));
@@ -124,5 +125,138 @@ describe("prévia da importação do histórico (#999)", () => {
 
   it("o teto padrão é de 100 chamadas", () => {
     expect(TETO_DE_CHAMADAS_DA_PREVIA).toBe(100);
+  });
+
+  it("devolve mensagens e mídias dos chats recentes ocultos quando o acervo supera o teto", async () => {
+    const lidRecente = "111111111111111@lid";
+    const lidAntigo = "222222222222222@lid";
+    const grupo = "10000@g.us";
+    const recente = Math.floor(AGORA / 1000) - 10;
+    const linhas = [
+      { chatId: lidRecente, mensagem: m("N1", { timestamp: recente, type: "ptt" }) },
+      { chatId: lidRecente, mensagem: m("N2", { timestamp: recente - 1, type: "image" }) },
+      { chatId: lidRecente, mensagem: m("N3", { timestamp: recente - 2, type: "reaction" }) },
+      { chatId: lidRecente, mensagem: m("", { timestamp: recente - 3 }) },
+      ...Array.from({ length: 1000 }, (_, i) => ({
+        chatId: grupo, mensagem: m(`G${i}`, { timestamp: recente - 4 - i }),
+      })),
+      { chatId: lidAntigo, mensagem: m("A1") },
+    ];
+    const canal = {
+      ...canalDeMentira([{ id: grupo, ts: recente }], {}),
+      paginaDeConversasNoAcervo: vi.fn(async (_s: string, o: { offset: number; limit: number; ordem?: "asc" | "desc" }) => {
+        const ordenadas = o.ordem === "desc" ? linhas : [...linhas].reverse();
+        const pagina = ordenadas.slice(o.offset, o.offset + o.limit);
+        return {
+          lidas: pagina.length,
+          conversas: pagina.filter(({ chatId }) => chatId !== grupo).map(({ chatId, mensagem }) => ({
+            chatId, ultimaEm: mensagem.timestamp, mensagens: [mensagem],
+          })),
+        };
+      }),
+    };
+    const previa = await calcularPrevia(ADMIN, ORG, "todos", "sessao", 90, {
+      canal, agora: AGORA, tetoDeChamadas: 2,
+    });
+    expect(previa).toMatchObject({ conversas: 1, mensagens: 2, audios: 1, imagens: 1, parcial: true });
+    expect(canal.paginaDeConversasNoAcervo.mock.calls.map(([, { offset, ordem }]) => [offset, ordem]))
+      .toEqual([[0, "desc"], [500, "desc"]]);
+    expect(canal.paginaDeMensagens).not.toHaveBeenCalled();
+  });
+
+  it("soma chats da lista e do acervo sem repetir e continua depois da página curta", async () => {
+    const listado = "15550000001@c.us";
+    const alias = "15550000001@s.whatsapp.net";
+    const oculto = "111111111111111@lid";
+    const soNaLista = "15550000002@c.us";
+    const ultimaEm = desde90 + 100;
+    const canal = {
+      ...canalDeMentira([{ id: listado, ts: ultimaEm }, { id: soNaLista, ts: ultimaEm }], {
+        [soNaLista]: [m("3")],
+      }),
+      paginaDeConversasNoAcervo: vi.fn(async (_s: string, { offset }: { offset: number }) => {
+        const todas = [
+          { chatId: alias, ultimaEm, mensagens: [m(`false_${alias}_A`)] },
+          { chatId: oculto, ultimaEm, mensagens: [m(`false_${oculto}_B`)] },
+          { chatId: listado, ultimaEm, mensagens: [m(`false_${listado}_A`)] },
+        ];
+        const conversas = todas.slice(offset, offset + 1);
+        return { conversas, lidas: conversas.length };
+      }),
+    };
+    const previa = await calcularPrevia(ADMIN, ORG, "todos", "sessao", 90, { canal, agora: AGORA });
+    expect(previa).toMatchObject({ conversas: 3, mensagens: 3, parcial: false });
+    expect(canal.paginaDeConversasNoAcervo.mock.calls.map(([, o]) => o.offset)).toEqual([0, 1, 2, 3]);
+    expect(canal.paginaDeMensagens.mock.calls.map(([, chatId]) => chatId)).toEqual([soNaLista, soNaLista]);
+
+    const parcial = await calcularPrevia(ADMIN, ORG, "todos", "sessao", 90, {
+      canal, agora: AGORA, tetoDeChamadas: 1,
+    });
+    expect(parcial).toMatchObject({ conversas: 1, mensagens: 1, parcial: true });
+    expect(canal.paginaDeConversasNoAcervo).toHaveBeenCalledTimes(5);
+  });
+
+  it("conta no parcial do so_crm só o chat oculto que as páginas ligam a uma ficha", async () => {
+    const oculto = "111111111111111@lid";
+    const semFicha = "222222222222222@lid";
+    const canal = {
+      ...canalDeMentira([], {}),
+      resolvePhoneForLid: vi.fn(async () => null),
+      paginaDeConversasNoAcervo: async (_s: string, { offset }: { offset: number }) => ({
+        conversas: offset === 0 ? [
+          { chatId: oculto, ultimaEm: desde90 + 100, mensagens: [m("1")] },
+          { chatId: semFicha, ultimaEm: desde90 + 100, mensagens: [m("2")] },
+        ] : [{
+          chatId: oculto, ultimaEm: desde90 + 99,
+          mensagens: [m("3", { _data: { key: { remoteJidAlt: "5511900000001@c.us" } } })],
+        }],
+        lidas: offset === 0 ? 2 : 1,
+      }),
+    };
+    const previa = await calcularPrevia(ADMIN, ORG, "so_crm", "sessao", 90, {
+      canal, agora: AGORA, tetoDeChamadas: 2,
+    });
+    expect(previa).toMatchObject({ conversas: 1, mensagens: 2, parcial: true });
+    expect(canal.resolvePhoneForLid).not.toHaveBeenCalled();
+    expect(canal.paginaDeMensagens).not.toHaveBeenCalled();
+  });
+
+  it("com o acervo completo, confirma uma ficha que depende do telefone resolvido para o lid", async () => {
+    const chatId = "111111111111111@lid";
+    const canal = {
+      ...canalDeMentira([], {}),
+      resolvePhoneForLid: vi.fn(async () => "5511900000001"),
+      paginaDeConversasNoAcervo: async (_s: string, { offset }: { offset: number }) => ({
+        conversas: offset === 0 ? [{ chatId, ultimaEm: desde90 + 100, mensagens: [m("1")] }] : [],
+        lidas: offset === 0 ? 1 : 0,
+      }),
+    };
+    const previa = await calcularPrevia(ADMIN, ORG, "so_crm", "sessao", 90, { canal, agora: AGORA });
+    expect(previa).toMatchObject({ conversas: 1, mensagens: 1, parcial: false });
+    expect(canal.resolvePhoneForLid).toHaveBeenCalledTimes(1);
+    expect(canal.paginaDeMensagens).not.toHaveBeenCalled();
+  });
+
+  it("sinaliza parcial se a descoberta atingir o prazo antes do teto de chamadas", async () => {
+    let tempo = 0;
+    const relogio = vi.spyOn(performance, "now").mockImplementation(() => tempo);
+    try {
+      const canal = {
+        ...canalDeMentira([], {}),
+        paginaDeConversasNoAcervo: vi.fn(async () => {
+          tempo += 11_000;
+          return {
+            conversas: [{ chatId: "111111111111111@lid", ultimaEm: desde90 + 100, mensagens: [m("1")] }],
+            lidas: 1,
+          };
+        }),
+      };
+      const previa = await calcularPrevia(ADMIN, ORG, "todos", "sessao", 90, { canal, agora: AGORA });
+      expect(previa).toMatchObject({ conversas: 1, mensagens: 1, parcial: true });
+      expect(canal.paginaDeConversasNoAcervo).toHaveBeenCalledTimes(8);
+      expect(tempo).toBe(88_000);
+    } finally {
+      relogio.mockRestore();
+    }
   });
 });
