@@ -50,9 +50,21 @@ const canal = vi.hoisted(() => ({
   telefoneDoLid: {} as Record<string, string>,
   /** Falha de transporte em `/lids/{lid}`: lança só quando quem chama pediu `falhaLanca`. */
   falhaNoLid: null as string | null,
+  acervo: undefined as Array<{ chatId: string; ultimaEm: number }> | null | undefined,
+  falhaNoAcervoEm: -1,
 }));
 vi.mock("@/lib/waha/client", () => ({
   getWahaClient: () => ({
+    ...(canal.acervo !== undefined && {
+      async paginaDeConversasNoAcervo(session: string, opts: { offset: number; desde: number; ate: number }) {
+        canal.chamadas.push(`acervo:${session}:${opts.offset}`);
+        if (canal.falhaNoAcervoEm === opts.offset) throw new Error("canal indisponível");
+        if (!canal.acervo) return null;
+        const fatia = canal.acervo.filter((c) => c.ultimaEm >= opts.desde && c.ultimaEm <= opts.ate)
+          .slice(opts.offset, opts.offset + 1);
+        return { conversas: fatia.filter((c) => !c.chatId.endsWith("@g.us")), lidas: fatia.length };
+      },
+    }),
     async paginaDeConversas(session: string, opts: { limit: number; offset: number }) {
       canal.chamadas.push(`chats:${session}:${opts.offset}`);
       const fatia = canal.chats.slice(opts.offset, opts.offset + opts.limit);
@@ -69,12 +81,12 @@ vi.mock("@/lib/waha/client", () => ({
       }
       return canal.telefoneDoLid[lid] ?? null;
     },
-    async paginaDeMensagens(session: string, chatId: string, opts: { limit: number; offset: number; desde: number }) {
+    async paginaDeMensagens(session: string, chatId: string, opts: { limit: number; offset: number; desde: number; ate?: number }) {
       canal.chamadas.push(`msgs:${session}:${chatId}:${opts.offset}:${opts.limit}`);
       if (canal.falha) throw new Error(canal.falha);
       canal.aoLerMensagens?.();
       const bruto = (canal.mensagens[chatId] ?? [])
-        .filter((m) => typeof m.timestamp === "number" && (m.timestamp as number) >= opts.desde)
+        .filter((m) => typeof m.timestamp === "number" && m.timestamp >= opts.desde && m.timestamp <= (opts.ate ?? Infinity))
         .sort((a, b) => (a.timestamp as number) - (b.timestamp as number))
         .slice(opts.offset, opts.offset + Math.min(opts.limit, canal.maxPorPagina));
       // `invalido` = o item que o schema do cliente recusaria: conta em `lidas`, não vem.
@@ -356,6 +368,8 @@ beforeEach(() => {
   canal.aoLerMensagens = null;
   canal.telefoneDoLid = {};
   canal.falhaNoLid = null;
+  canal.acervo = undefined;
+  canal.falhaNoAcervoEm = -1;
   auditEspiao.mockReset();
   espioes.dispatch.mockReset();
   espioes.posEntrada.mockReset();
@@ -368,6 +382,74 @@ beforeEach(() => {
 });
 
 describe("rodarUmaRodada", () => {
+  it("retoma a descoberta, mantém a janela e importa o chat oculto uma vez", async () => {
+    const grupo = "120363000000000001@g.us";
+    canal.chats = [{ id: TEL, ultimaEm: agora - DIA }];
+    canal.acervo = [
+      { chatId: grupo, ultimaEm: agora - 6 * DIA },
+      { chatId: LID, ultimaEm: agora - 5 * DIA },
+      { chatId: LID, ultimaEm: agora - 4 * DIA },
+      { chatId: TEL.replace("@s.whatsapp.net", "@c.us"), ultimaEm: agora - 2 * DIA },
+    ];
+    const db = bancoDeMentira();
+    novaImportacao(db);
+    const teto = { conversas: 1, mensagens: 300, chamadas: 2 };
+    let tempo = agora * 1000;
+    const rodar = () => rodarUmaRodada(db.admin as never, IMP, teto, { relogio: () => tempo });
+    expect((await rodar()).status).toBe("rodando");
+    expect(canal.chamadas).toEqual(["acervo:nome-no-canal:0", "acervo:nome-no-canal:1"]);
+    expect(db.importacoes.get(IMP)).toMatchObject({ cursor: { descoberta: { offset: 2, ate: agora - 1 } } });
+    expect(db.messages).toHaveLength(0);
+
+    canal.falhaNoAcervoEm = 3;
+    expect((await rodar()).status).toBe("erro");
+    expect(db.importacoes.get(IMP)).toMatchObject({ cursor: { descoberta: { offset: 3 } } });
+    canal.falhaNoAcervoEm = -1;
+    db.importacoes.get(IMP)!.status = "rodando";
+
+    // Mensagem ao vivo inserida no acervo durante a varredura e visível no chat.
+    tempo += DIA * 1000;
+    canal.acervo.unshift({ chatId: LID, ultimaEm: agora });
+    canal.mensagens[LID]!.push({ id: `false_${LID}_NOVA`, from: LID, timestamp: agora, body: "nova" });
+    const chatNovo = "15550000003@c.us";
+    canal.chats.unshift({ id: chatNovo, ultimaEm: agora });
+    canal.mensagens[chatNovo] = [{ id: `false_${chatNovo}_NOVA`, from: chatNovo, timestamp: agora, body: "nova" }];
+    for (let i = 0; i < 15 && db.importacoes.get(IMP)!.status === "rodando"; i++) {
+      canal.chamadas = [];
+      await rodar();
+      expect(canal.chamadas.length).toBeLessThanOrEqual(2);
+      // Após a primeira conversa, mexer na lista não muda a próxima posição.
+      if (db.importacoes.get(IMP)!.conversas_feitas === 1) canal.chats = [];
+    }
+    expect(db.importacoes.get(IMP)).toMatchObject({
+      status: "concluida", conversas_feitas: 2, mensagens_gravadas: 4, mensagens_existentes: 0,
+    });
+    expect(db.messages.map((m) => m.external_id).sort()).toEqual(
+      [`false_${TEL}_A1`, "A2", `false_${LID}_B1`, "B2"].sort(),
+    );
+    expect(canal.chamadas.some((c) => c.startsWith("chats:"))).toBe(false);
+  });
+
+  it("engine sem busca no acervo segue pela lista em todas as rodadas", async () => {
+    canal.acervo = null;
+    const db = bancoDeMentira();
+    novaImportacao(db);
+    expect((await rodarUmaRodada(db.admin as never, IMP, { ...SEM_TETO, conversas: 1 })).status).toBe("rodando");
+    expect((await rodarUmaRodada(db.admin as never, IMP, SEM_TETO)).status).toBe("concluida");
+    expect(canal.chamadas.filter((c) => c.startsWith("acervo:"))).toEqual(["acervo:nome-no-canal:0"]);
+    expect(db.messages).toHaveLength(4);
+  });
+
+  it("um cursor antigo no meio da conferência mantém a posição da lista original", async () => {
+    canal.acervo = [{ chatId: LID, ultimaEm: agora - DIA }];
+    const db = bancoDeMentira();
+    novaImportacao(db, { cursor: { indiceConversa: 2, offsetMensagens: 1, desde: agora - 30 * DIA } });
+    expect((await rodarUmaRodada(db.admin as never, IMP, SEM_TETO)).status).toBe("concluida");
+    expect(canal.chamadas).toContain(`msgs:nome-no-canal:${LID}:1:100`);
+    expect(canal.chamadas.some((c) => c.startsWith("acervo:"))).toBe(false);
+    expect(db.messages.map((m) => m.external_id)).toEqual([`false_${LID}_B1`, "B2"]);
+  });
+
   it.each(["0@s.whatsapp.net", "0@c.us"])("ignora avisos de %s e importa os chats seguintes (#3519)", async (chat) => {
     canal.chats.unshift({ id: chat, ultimaEm: agora });
     canal.mensagens[chat] = [
@@ -853,6 +935,8 @@ describe("rodarUmaRodada: escopo, janela e origem da queda (Spec 32)", () => {
   });
 
   it("so_crm: casa pelo @lid da ficha, e pelo telefone que a mensagem traz (remoteJidAlt)", async () => {
+    canal.chats = [{ id: TEL, ultimaEm: agora - DIA }];
+    canal.acervo = [{ chatId: LID, ultimaEm: agora - DIA }];
     const db = bancoDeMentira();
     db.fichas.push({ id: "ct-lid", organization_id: ORG, phone_number: null, wa_lid: "111111111111111", is_merged_into: null, is_anonymized: false });
     novaImportacao(db, { escopo: "so_crm" });

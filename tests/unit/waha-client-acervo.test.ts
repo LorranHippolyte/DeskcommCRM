@@ -2,10 +2,9 @@
  * Leitura do acervo no cliente do WAHA (importador de histórico, #999).
  * Fixture anonimizada no formato medido no WAHA 2026.7.2 (NOWEB).
  */
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { setTimeout as esperar } from "node:timers/promises";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WahaClient } from "@/lib/waha/client";
 
 const fx = JSON.parse(readFileSync("lib/waha/__fixtures__/acervo-noweb-2026.7.2.json", "utf8")) as {
@@ -14,8 +13,7 @@ const fx = JSON.parse(readFileSync("lib/waha/__fixtures__/acervo-noweb-2026.7.2.
   midia: { disponivel: unknown; expirada: unknown };
 };
 
-let server: Server;
-let base = "";
+const base = "http://canal.test";
 let urls: string[] = [];
 let headers: Array<string | string[] | undefined> = [];
 let forcarStatus: number | null = null;
@@ -28,41 +26,39 @@ let atrasoDaMidia = 0;
 /** Manda o cabeçalho e o começo do corpo já, e o resto só depois do atraso. */
 let corpoPelaMetade = false;
 
-beforeAll(async () => {
-  server = createServer((req, res) => {
-    urls.push(req.url ?? "");
-    headers.push(req.headers["x-api-key"]);
-    res.setHeader("content-type", "application/json");
-    if (forcarStatus) {
-      res.statusCode = forcarStatus;
-      return res.end("{}");
+// A resposta usa o AbortSignal entregue pelo cliente, inclusive durante a leitura do corpo.
+async function canalFalso(url: string | URL, init?: RequestInit): Promise<Response> {
+  const u = new URL(url);
+  urls.push(u.pathname + u.search);
+  headers.push(new Headers(init?.headers).get("x-api-key") ?? undefined);
+  if (forcarStatus) return Response.json({}, { status: forcarStatus });
+  if (corpoForcado !== null) return new Response(corpoForcado);
+  if (u.pathname === "/api/s1/chats") return Response.json(fx.chats);
+  const m = u.pathname.match(/^\/api\/s1\/chats\/([^/]+)\/messages$/);
+  if (m) return Response.json([...(fx.messages[decodeURIComponent(m[1] ?? "")] ?? []), ...mensagensExtras]);
+  if (/^\/api\/s1\/chats\/[^/]+\/messages\/[^/]+$/.test(u.pathname)) {
+    const signal = init?.signal ?? undefined;
+    if (atrasoDaMidia > 0 && corpoPelaMetade) {
+      const bytes = new TextEncoder();
+      return new Response(new ReadableStream({
+        async start(controller) {
+          controller.enqueue(bytes.encode('{"media":'));
+          try {
+            await esperar(atrasoDaMidia, undefined, { signal });
+            controller.enqueue(bytes.encode(JSON.stringify(midia) + "}"));
+            controller.close();
+          } catch (erro) {
+            controller.error(erro);
+          }
+        },
+      }));
     }
-    if (corpoForcado !== null) return res.end(corpoForcado);
-    const u = new URL(req.url ?? "", "http://x");
-    if (u.pathname === "/api/s1/chats") return res.end(JSON.stringify(fx.chats));
-    const m = u.pathname.match(/^\/api\/s1\/chats\/([^/]+)\/messages$/);
-    if (m) return res.end(JSON.stringify([...(fx.messages[decodeURIComponent(m[1] ?? "")] ?? []), ...mensagensExtras]));
-    if (/^\/api\/s1\/chats\/[^/]+\/messages\/[^/]+$/.test(u.pathname)) {
-      if (atrasoDaMidia > 0 && corpoPelaMetade) {
-        res.write('{"media":');
-        const t = setTimeout(() => res.end(JSON.stringify(midia) + "}"), atrasoDaMidia);
-        res.on("close", () => clearTimeout(t));
-        return;
-      }
-      if (atrasoDaMidia > 0) {
-        const t = setTimeout(() => res.end(JSON.stringify(midia)), atrasoDaMidia);
-        res.on("close", () => clearTimeout(t));
-        return;
-      }
-      return res.end(JSON.stringify(midia));
-    }
-    res.statusCode = 404;
-    res.end("{}");
-  });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-});
-afterAll(() => new Promise<void>((r) => server.close(() => r())));
+    if (atrasoDaMidia > 0) await esperar(atrasoDaMidia, undefined, { signal });
+    return Response.json(midia);
+  }
+  return Response.json({}, { status: 404 });
+}
+
 beforeEach(() => {
   urls = [];
   headers = [];
@@ -72,7 +68,9 @@ beforeEach(() => {
   mensagensExtras = [];
   atrasoDaMidia = 0;
   corpoPelaMetade = false;
+  vi.stubGlobal("fetch", canalFalso);
 });
+afterEach(() => vi.unstubAllGlobals());
 
 const novo = () => new WahaClient(base, "chave");
 
@@ -114,9 +112,77 @@ describe("paginaDeConversas", () => {
   });
 
   it("página só de grupo: nenhuma conversa, mas lidas > 0 (não é o fim)", async () => {
-    corpoForcado = JSON.stringify([{ id: "120363000000000001@g.us" }, { id: "status@broadcast" }]);
+    corpoForcado = JSON.stringify([
+      { id: "120363000000000001@g.us" },
+      { id: "status@broadcast" },
+      { id: "10000@broadcast" },
+      { id: "10000@newsletter" },
+    ]);
     const r = await novo().paginaDeConversas("s1", { limit: 2, offset: 0 });
-    expect(r).toEqual({ conversas: [], lidas: 2 });
+    expect(r).toEqual({ conversas: [], lidas: 4 });
+  });
+});
+
+describe("paginaDeConversasNoAcervo", () => {
+  const janela = { limit: 500, offset: 498, desde: 100, ate: 200 };
+  it("pede a janela fechada sem mídia e lê o chat do id, incluindo ids com participante", async () => {
+    corpoForcado = JSON.stringify([
+      { id: "true_111111111111111@lid_A", from: "15550000001@c.us", timestamp: 150 },
+      { id: "false_111111111111111@lid_B_15550000001@c.us", timestamp: 200 },
+      { id: "false_15550000002@c.us_C", timestamp: 100 },
+      { id: "false_10000@g.us_D_15550000001@c.us", timestamp: 170 },
+      { id: "false_status@broadcast_E", timestamp: 170 },
+      { id: "false_10000@broadcast_F", timestamp: 170 },
+      { id: "false_10000@newsletter_G", timestamp: 170 },
+      { id: "false_222222222222222@lid_H", timestamp: 99 },
+      { id: "false_333333333333333@lid_I", timestamp: 201 },
+    ]);
+    expect(await novo().paginaDeConversasNoAcervo("s1", janela)).toEqual({
+      conversas: [
+        { chatId: "111111111111111@lid", ultimaEm: 200 },
+        { chatId: "15550000002@c.us", ultimaEm: 100 },
+      ],
+      lidas: 9,
+    });
+    const url = new URL(urls[0]!, "http://x");
+    expect(url.pathname).toBe("/api/s1/chats/all/messages");
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      limit: "500", offset: "498", "filter.timestamp.gte": "100", "filter.timestamp.lte": "200",
+      downloadMedia: "false", sortBy: "timestamp", sortOrder: "asc",
+    });
+  });
+
+  it.each([400, 404, 422])("resposta %i sinaliza engine sem suporte à busca", async (status) => {
+    forcarStatus = status;
+    await expect(novo().paginaDeConversasNoAcervo("s1", janela)).resolves.toBeNull();
+  });
+
+  it("entrega à prévia as mensagens individuais válidas, em ordem descendente no canal", async () => {
+    const chatId = "111111111111111@lid";
+    const imagem = { id: `false_${chatId}_A`, timestamp: 200, type: "image" };
+    const audio = { id: `true_${chatId}_B`, timestamp: 199, type: "ptt" };
+    corpoForcado = JSON.stringify([
+      imagem, audio,
+      { id: `true_${chatId}_C`, timestamp: 198, body: 42 },
+      { id: `false_10000@g.us_A_${chatId}`, timestamp: 197, type: "image" },
+      { id: "false_status@broadcast_A", timestamp: 196 },
+      { id: "false_10000@broadcast_A", timestamp: 195 },
+      { id: "false_10000@newsletter_A", timestamp: 194 },
+      { id: `true_${chatId}_D`, timestamp: 201 },
+      { id: `false_${chatId}_E`, timestamp: 99 },
+      { timestamp: 180 },
+    ]);
+    expect(await novo().paginaDeConversasNoAcervo("s1", { ...janela, ordem: "desc", incluirMensagens: true }))
+      .toEqual({ conversas: [{ chatId, ultimaEm: 200, mensagens: [imagem, audio] }], lidas: 10 });
+    expect(urls[0]).toContain("sortOrder=desc");
+  });
+
+  it("distingue falha de servidor e resposta inválida do fim da busca", async () => {
+    forcarStatus = 503;
+    await expect(novo().paginaDeConversasNoAcervo("s1", janela)).rejects.toThrow("waha_messages_503");
+    forcarStatus = null;
+    corpoForcado = "{}";
+    await expect(novo().paginaDeConversasNoAcervo("s1", janela)).rejects.toThrow("waha_messages_invalido");
   });
 });
 
@@ -147,6 +213,15 @@ describe("listarMensagens", () => {
       desde: 1760000300,
     });
     expect(r.map((m) => m.timestamp)).toEqual([1760000300, 1760000400]);
+  });
+
+  it("fecha também a leitura por chat, mantendo a quantidade bruta para o offset", async () => {
+    const r = await novo().paginaDeMensagens("s1", "5511900000001@s.whatsapp.net", {
+      limit: 20, offset: 0, desde: 1760000300, ate: 1760000300,
+    });
+    expect(urls[0]).toContain("filter.timestamp.lte=1760000300");
+    expect(r.lidas).toBe(4);
+    expect(r.mensagens.map((m) => m.timestamp)).toEqual([1760000300]);
   });
 
   it("preserva remoteJidAlt do chat @lid", async () => {
