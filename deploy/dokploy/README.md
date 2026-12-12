@@ -141,6 +141,9 @@ pronto para receber eventos.
    confirme que a cópia chegou ao R2. Confira que app, worker, scheduler e
    vigia continuam parados. Retome o Supabase no comando normal antes do CRM.
 3. Troque `DESKCOMM_VERSION` e os três `DESKCOMM_*_DIGEST` no Environment do CRM.
+   Enquanto o `app` for construído aqui (bloco TEMPORÁRIO do
+   `docker-compose.dokploy.yml`), a versão nova não chega a ele: volte o bloco
+   para a imagem publicada, ou refaça a branch `release/…` sobre a tag nova.
    Clique **Deploy**, confira duração e resultado do migrate, saúde do app e
    login. Falha de RLS lista as tabelas e bloqueia a subida.
 4. Para voltar, mantenha o CRM parado, restaure a cópia anterior e volte a
